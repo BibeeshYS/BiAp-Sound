@@ -1,0 +1,176 @@
+import type { VoiceLanguageCode } from '../types';
+
+export interface NativeAlertStatus {
+  isNativeAndroid: boolean;
+  hasPermission: boolean;
+  enabled: boolean;
+  allowUpiApps: boolean;
+  allowBankSms: boolean;
+  pendingCount: number;
+}
+
+export interface NativeDetectedPayment {
+  amount: number;
+  provider: string;
+  payerName: string;
+  referenceId: string;
+  sourceType: 'upi_app' | 'bank_sms';
+  rawText: string;
+  timestamp: number;
+  alreadySpoken: boolean;
+}
+
+export interface NativeAlertConfig {
+  enabled?: boolean;
+  language?: VoiceLanguageCode;
+  voiceRate?: number;
+  voiceVolume?: number;
+  minAlertAmount?: number;
+  announcePayer?: boolean;
+  announceMethod?: boolean;
+  allowUpiApps?: boolean;
+  allowBankSms?: boolean;
+}
+
+interface CapacitorPluginHandle {
+  remove: () => Promise<void> | void;
+}
+
+interface PaymentAlertCapacitorPlugin {
+  getStatus: () => Promise<NativeAlertStatus>;
+  openNotificationAccessSettings: () => Promise<void>;
+  updateConfig: (config: NativeAlertConfig) => Promise<void>;
+  drainPendingPayments: () => Promise<{ payments: NativeDetectedPayment[] }>;
+  testNativeVoice: () => Promise<void>;
+  addListener?: (
+    eventName: 'paymentDetected',
+    callback: (payment: NativeDetectedPayment) => void
+  ) => Promise<CapacitorPluginHandle> | CapacitorPluginHandle;
+}
+
+interface WindowWithCapacitor extends Window {
+  Capacitor?: {
+    isNativePlatform?: () => boolean;
+    getPlatform?: () => string;
+    Plugins?: {
+      PaymentAlert?: PaymentAlertCapacitorPlugin;
+    };
+  };
+}
+
+function getPlugin(): PaymentAlertCapacitorPlugin | null {
+  if (typeof window === 'undefined') return null;
+  const cap = (window as WindowWithCapacitor).Capacitor;
+  if (!cap?.Plugins?.PaymentAlert) return null;
+  if (typeof cap.getPlatform === 'function' && cap.getPlatform() !== 'android') {
+    return null;
+  }
+  return cap.Plugins.PaymentAlert;
+}
+
+export function isNativeAndroidApp(): boolean {
+  return getPlugin() !== null;
+}
+
+export async function getNativeAlertStatus(): Promise<NativeAlertStatus> {
+  const plugin = getPlugin();
+  if (!plugin) {
+    return {
+      isNativeAndroid: false,
+      hasPermission: false,
+      enabled: false,
+      allowUpiApps: true,
+      allowBankSms: true,
+      pendingCount: 0,
+    };
+  }
+  try {
+    return await plugin.getStatus();
+  } catch {
+    return {
+      isNativeAndroid: true,
+      hasPermission: false,
+      enabled: false,
+      allowUpiApps: true,
+      allowBankSms: true,
+      pendingCount: 0,
+    };
+  }
+}
+
+export async function openNotificationAccessSettings(): Promise<boolean> {
+  const plugin = getPlugin();
+  if (!plugin) return false;
+  try {
+    await plugin.openNotificationAccessSettings();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncNativeAlertConfig(config: NativeAlertConfig): Promise<void> {
+  const plugin = getPlugin();
+  if (!plugin) return;
+  try {
+    await plugin.updateConfig(config);
+  } catch {
+    // Ignore native bridge sync errors
+  }
+}
+
+export async function drainPendingNativePayments(): Promise<NativeDetectedPayment[]> {
+  const plugin = getPlugin();
+  if (!plugin) return [];
+  try {
+    const res = await plugin.drainPendingPayments();
+    return Array.isArray(res?.payments) ? res.payments : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function testNativeBackgroundVoice(): Promise<boolean> {
+  const plugin = getPlugin();
+  if (!plugin) return false;
+  try {
+    await plugin.testNativeVoice();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function addNativePaymentListener(
+  callback: (payment: NativeDetectedPayment) => void
+): () => void {
+  const plugin = getPlugin();
+  if (!plugin?.addListener) {
+    return () => {};
+  }
+
+  let removed = false;
+  let handle: CapacitorPluginHandle | null = null;
+
+  try {
+    const maybePromise = plugin.addListener('paymentDetected', callback);
+    if (maybePromise && typeof (maybePromise as Promise<CapacitorPluginHandle>).then === 'function') {
+      void (maybePromise as Promise<CapacitorPluginHandle>).then((h) => {
+        if (removed) {
+          void h?.remove?.();
+        } else {
+          handle = h;
+        }
+      });
+    } else {
+      handle = maybePromise as CapacitorPluginHandle;
+    }
+  } catch {
+    return () => {};
+  }
+
+  return () => {
+    removed = true;
+    void handle?.remove?.();
+  };
+}

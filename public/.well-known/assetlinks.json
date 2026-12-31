@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "studio.ai.biapautoalert.twa",
+      "sha256_cert_fingerprints": [
+        "F0:F9:ED:F9:B8:0F:3B:01:63:32:24:5C:07:3D:99:C5:CB:9E:CE:D7:A1:35:5E:41:3A:D0:7C:74:A5:F6:B8:0C"
+      ]
+    }
+  }
+]

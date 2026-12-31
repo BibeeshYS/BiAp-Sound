@@ -1,0 +1,6 @@
+{
+  "name": "BiAp Sound",
+  "description": "Instant voice payment notifications and live UPI and card soundbox console for shopkeepers and sellers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
