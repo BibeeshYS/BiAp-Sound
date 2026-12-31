@@ -29,10 +29,17 @@ if (!fs.existsSync(manifestPath)) {
 let manifest = fs.readFileSync(manifestPath, 'utf8');
 
 if (!manifest.includes('android.permission.WAKE_LOCK')) {
-  manifest = manifest.replace(
-    /<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/,
-    `<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />`
-  );
+  if (/<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/.test(manifest)) {
+    manifest = manifest.replace(
+      /<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/,
+      `<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />`
+    );
+  } else {
+    manifest = manifest.replace(
+      /<application\b/,
+      `    <uses-permission android:name="android.permission.WAKE_LOCK" />\n\n    <application`
+    );
+  }
 }
 
 if (!manifest.includes('android.intent.action.TTS_SERVICE')) {
