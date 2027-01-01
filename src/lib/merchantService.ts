@@ -51,7 +51,10 @@ export function normalizeMobileNumber(raw: string): string {
 export function normalizeProfile(raw: Partial<MerchantProfile>, uid: string): MerchantProfile {
   const mobileNumber = typeof raw.mobileNumber === 'string' ? raw.mobileNumber : '';
   const upiId = typeof raw.upiId === 'string' ? raw.upiId : '';
-  const registrationComplete = Boolean(raw.registrationComplete) && upiId.includes('@');
+  const registrationComplete =
+    Boolean(raw.registrationComplete) &&
+    mobileNumber.replace(/\D/g, '').length >= 10 &&
+    upiId.includes('@');
 
   return {
     ownerId: raw.ownerId || uid,

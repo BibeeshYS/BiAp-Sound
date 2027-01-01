@@ -32,6 +32,13 @@ export interface NativeAlertConfig {
   allowBankSms?: boolean;
 }
 
+export interface NativeAuthCallbackPayload {
+  idToken: string;
+  accessToken: string;
+  state: string;
+  error: string;
+}
+
 interface CapacitorPluginHandle {
   remove: () => Promise<void> | void;
 }
@@ -39,12 +46,15 @@ interface CapacitorPluginHandle {
 interface PaymentAlertCapacitorPlugin {
   getStatus: () => Promise<NativeAlertStatus>;
   openNotificationAccessSettings: () => Promise<void>;
+  openExternalAuth: (options: { url: string }) => Promise<void>;
+  consumePendingAuth: () => Promise<NativeAuthCallbackPayload>;
+  pickSimPhoneNumber: () => Promise<{ phoneNumber: string; cancelled: boolean }>;
   updateConfig: (config: NativeAlertConfig) => Promise<void>;
   drainPendingPayments: () => Promise<{ payments: NativeDetectedPayment[] }>;
   testNativeVoice: () => Promise<void>;
   addListener?: (
-    eventName: 'paymentDetected',
-    callback: (payment: NativeDetectedPayment) => void
+    eventName: 'paymentDetected' | 'googleAuthCallback',
+    callback: (payload: never) => void
   ) => Promise<CapacitorPluginHandle> | CapacitorPluginHandle;
 }
 
@@ -153,7 +163,10 @@ export function addNativePaymentListener(
   let handle: CapacitorPluginHandle | null = null;
 
   try {
-    const maybePromise = plugin.addListener('paymentDetected', callback);
+    const maybePromise = plugin.addListener(
+      'paymentDetected',
+      callback as (payload: never) => void
+    );
     if (maybePromise && typeof (maybePromise as Promise<CapacitorPluginHandle>).then === 'function') {
       void (maybePromise as Promise<CapacitorPluginHandle>).then((h) => {
         if (removed) {
@@ -173,4 +186,73 @@ export function addNativePaymentListener(
     removed = true;
     void handle?.remove?.();
   };
+}
+
+export async function openNativeGoogleAuth(url: string): Promise<boolean> {
+  const plugin = getPlugin();
+  if (!plugin?.openExternalAuth) return false;
+  await plugin.openExternalAuth({ url });
+  return true;
+}
+
+export async function consumePendingNativeAuth(): Promise<NativeAuthCallbackPayload | null> {
+  const plugin = getPlugin();
+  if (!plugin?.consumePendingAuth) return null;
+  try {
+    const res = await plugin.consumePendingAuth();
+    if (!res || (!res.idToken && !res.accessToken && !res.error)) {
+      return null;
+    }
+    return res;
+  } catch {
+    return null;
+  }
+}
+
+export function addNativeAuthListener(
+  callback: (payload: NativeAuthCallbackPayload) => void
+): () => void {
+  const plugin = getPlugin();
+  if (!plugin?.addListener) {
+    return () => {};
+  }
+
+  let removed = false;
+  let handle: CapacitorPluginHandle | null = null;
+
+  try {
+    const maybePromise = plugin.addListener(
+      'googleAuthCallback',
+      callback as (payload: never) => void
+    );
+    if (maybePromise && typeof (maybePromise as Promise<CapacitorPluginHandle>).then === 'function') {
+      void (maybePromise as Promise<CapacitorPluginHandle>).then((h) => {
+        if (removed) {
+          void h?.remove?.();
+        } else {
+          handle = h;
+        }
+      });
+    } else {
+      handle = maybePromise as CapacitorPluginHandle;
+    }
+  } catch {
+    return () => {};
+  }
+
+  return () => {
+    removed = true;
+    void handle?.remove?.();
+  };
+}
+
+export async function pickSimPhoneNumber(): Promise<{
+  phoneNumber: string;
+  cancelled: boolean;
+}> {
+  const plugin = getPlugin();
+  if (!plugin?.pickSimPhoneNumber) {
+    throw new Error('SIM number picker is only available inside the Android app.');
+  }
+  return plugin.pickSimPhoneNumber();
 }

@@ -8,7 +8,12 @@ import {
   X,
   VolumeX,
 } from 'lucide-react';
-import { auth, signInWithGoogle, signOutMerchant } from './lib/firebase';
+import {
+  auth,
+  signInWithGoogle,
+  signInWithGoogleTokens,
+  signOutMerchant,
+} from './lib/firebase';
 import {
   deletePayment,
   ensureMerchantProfile,
@@ -27,13 +32,18 @@ import {
   type VoicePreferences,
 } from './lib/voiceEngine';
 import {
+  addNativeAuthListener,
   addNativePaymentListener,
+  consumePendingNativeAuth,
   drainPendingNativePayments,
   getNativeAlertStatus,
+  isNativeAndroidApp,
+  openNativeGoogleAuth,
   openNotificationAccessSettings,
   syncNativeAlertConfig,
   testNativeBackgroundVoice,
   type NativeAlertStatus,
+  type NativeAuthCallbackPayload,
   type NativeDetectedPayment,
 } from './lib/nativePaymentAlert';
 import {
@@ -51,6 +61,34 @@ import { SoundboxView } from './components/SoundboxView';
 import { TransactionsView } from './components/TransactionsView';
 import { SettingsView } from './components/SettingsView';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { NativeAuthBridgeView } from './components/NativeAuthBridgeView';
+
+const NATIVE_AUTH_HOST = 'https://biapautoalert.ai.studio';
+const NATIVE_AUTH_STATE_KEY = 'biapsound_native_auth_state';
+
+function readNativeAuthBridgeParams(): { active: boolean; state: string } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('native_auth') === '1') {
+      return { active: true, state: params.get('state') || '' };
+    }
+  } catch {
+    // Ignore URL parsing errors
+  }
+  return { active: false, state: '' };
+}
+
+function generateAuthNonce(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 const NAV_ITEMS: { id: NavSection; label: string; mobileLabel: string; icon: typeof Volume2 }[] = [
   { id: 'counter', label: 'Alerts & QR', mobileLabel: 'Alerts', icon: Volume2 },
@@ -366,6 +404,76 @@ function ConsoleApp() {
     };
   }, [uid, profile?.registrationComplete, ingestNativePayment]);
 
+  // Handle Google Sign-In callback returning from Chrome Custom Tab into the Android APK
+  const completeNativeAuthCallback = useCallback(
+    async (payload: NativeAuthCallbackPayload) => {
+      if (!payload) return;
+      if (payload.error) {
+        setAuthError(payload.error);
+        setSigningIn(false);
+        return;
+      }
+      if (!payload.idToken && !payload.accessToken) return;
+
+      try {
+        const expectedState = window.sessionStorage.getItem(NATIVE_AUTH_STATE_KEY) || '';
+        window.sessionStorage.removeItem(NATIVE_AUTH_STATE_KEY);
+        if (expectedState && payload.state && expectedState !== payload.state) {
+          setAuthError('Sign-in session check failed. Please try logging in again.');
+          setSigningIn(false);
+          return;
+        }
+      } catch {
+        // Ignore sessionStorage restrictions
+      }
+
+      setSigningIn(true);
+      setAuthError(null);
+      try {
+        await signInWithGoogleTokens(payload.idToken, payload.accessToken);
+      } catch (err) {
+        setAuthError(
+          err instanceof Error ? err.message : 'Unable to finish Gmail sign-in in the app.'
+        );
+      } finally {
+        setSigningIn(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!isNativeAndroidApp()) return;
+
+    const checkPendingAuth = async () => {
+      const pending = await consumePendingNativeAuth();
+      if (pending) {
+        await completeNativeAuthCallback(pending);
+      }
+    };
+
+    void checkPendingAuth();
+    const removeAuthListener = addNativeAuthListener((payload) => {
+      void completeNativeAuthCallback(payload);
+    });
+
+    const onResumeAuth = () => {
+      if (document.visibilityState === 'visible') {
+        void checkPendingAuth();
+        // Release loading state if user backed out of Chrome Custom Tab without signing in
+        window.setTimeout(() => {
+          setSigningIn(false);
+        }, 1200);
+      }
+    };
+    document.addEventListener('visibilitychange', onResumeAuth);
+
+    return () => {
+      removeAuthListener();
+      document.removeEventListener('visibilitychange', onResumeAuth);
+    };
+  }, [completeNativeAuthCallback]);
+
   if (runtimeError) {
     throw runtimeError;
   }
@@ -374,6 +482,29 @@ function ConsoleApp() {
     setSigningIn(true);
     setAuthError(null);
     voiceEngine.unlockAudio();
+
+    if (isNativeAndroidApp()) {
+      try {
+        const state = generateAuthNonce();
+        try {
+          window.sessionStorage.setItem(NATIVE_AUTH_STATE_KEY, state);
+        } catch {
+          // Ignore storage error
+        }
+        const authUrl = `${NATIVE_AUTH_HOST}/?native_auth=1&state=${encodeURIComponent(state)}`;
+        const opened = await openNativeGoogleAuth(authUrl);
+        if (!opened) {
+          throw new Error('Unable to open Chrome for Gmail sign-in.');
+        }
+      } catch (err) {
+        setAuthError(
+          err instanceof Error ? err.message : 'Unable to launch Gmail sign-in.'
+        );
+        setSigningIn(false);
+      }
+      return;
+    }
+
     try {
       await signInWithGoogle();
     } catch (err) {
@@ -393,12 +524,14 @@ function ConsoleApp() {
 
   const handleCompleteRegistration = async (data: {
     shopName: string;
+    mobileNumber: string;
     upiId: string;
     language: VoiceLanguageCode;
   }) => {
     if (!uid) return;
     await updateMerchantProfile(uid, {
       shopName: data.shopName,
+      mobileNumber: data.mobileNumber,
       upiId: data.upiId,
       language: data.language,
       currency: 'INR',
@@ -553,6 +686,8 @@ function ConsoleApp() {
         <SellerRegistrationView
           profile={profile}
           userEmail={user.email}
+          nativeStatus={nativeStatus}
+          onOpenNotificationAccess={handleOpenNotificationAccess}
           onCompleteRegistration={handleCompleteRegistration}
           onSignOut={handleSignOut}
         />
@@ -567,7 +702,13 @@ function ConsoleApp() {
     <div className="min-h-screen bg-slate-50 flex">
       {/* Desktop Sidebar (256px) */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 z-20">
-        <div className="h-16 px-6 flex items-center border-b border-slate-200">
+        <div className="h-16 px-6 flex items-center gap-2.5 border-b border-slate-200">
+          <img
+            src="/biap-logo.png"
+            alt="BiAp Sound logo"
+            referrerPolicy="no-referrer"
+            className="w-8 h-8 rounded-lg object-cover shrink-0"
+          />
           <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
             BiAp Sound
           </span>
@@ -620,6 +761,12 @@ function ConsoleApp() {
         {/* Compact Top Bar (48px mobile / 64px desktop — keeps mobile sticky under 15%) */}
         <header className="h-12 lg:h-16 bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-20">
           <div className="flex items-center gap-2 text-sm min-w-0">
+            <img
+              src="/biap-logo.png"
+              alt="BiAp Sound logo"
+              referrerPolicy="no-referrer"
+              className="w-6 h-6 rounded-md object-cover shrink-0 lg:hidden"
+            />
             <span className="font-bold text-slate-900 lg:hidden whitespace-nowrap">
               BiAp Sound
             </span>
@@ -761,6 +908,15 @@ function ConsoleApp() {
 }
 
 export default function App() {
+  const nativeBridge = readNativeAuthBridgeParams();
+  if (nativeBridge.active) {
+    return (
+      <ErrorBoundary>
+        <NativeAuthBridgeView authState={nativeBridge.state} />
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary>
       <ConsoleApp />

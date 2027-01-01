@@ -35,10 +35,10 @@ export function SignInView({ onSignIn, signingIn, authError }: SignInViewProps) 
       <aside className="hidden lg:flex lg:col-span-6 bg-slate-900 text-slate-100 p-12 xl:p-16 flex-col justify-between">
         <div className="flex items-center gap-3">
           <img
-            src="/icon.svg"
-            alt="BiAp Sound icon"
+            src="/biap-logo.png"
+            alt="BiAp Sound logo"
             referrerPolicy="no-referrer"
-            className="w-10 h-10 rounded-xl shrink-0"
+            className="w-11 h-11 rounded-xl shrink-0 object-cover"
           />
           <span className="text-lg font-bold tracking-tight text-white whitespace-nowrap">
             BiAp Sound
@@ -70,10 +70,10 @@ export function SignInView({ onSignIn, signingIn, authError }: SignInViewProps) 
         <div className="w-full max-w-sm mx-auto my-auto py-8">
           <div className="flex flex-col items-center text-center mb-8">
             <img
-              src="/icon.svg"
-              alt="BiAp Sound icon"
+              src="/biap-logo.png"
+              alt="BiAp Sound logo"
               referrerPolicy="no-referrer"
-              className="w-16 h-16 rounded-2xl mb-5 lg:hidden"
+              className="w-20 h-20 rounded-2xl mb-5 object-cover lg:hidden"
             />
             <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
               BiAp Sound

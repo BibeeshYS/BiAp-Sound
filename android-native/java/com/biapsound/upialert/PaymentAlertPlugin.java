@@ -1,14 +1,18 @@
 package com.biapsound.upialert;
 
+import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.media.AudioAttributes;
+import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.text.TextUtils;
+
+import androidx.activity.result.IntentSenderRequest;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -16,6 +20,8 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.google.android.gms.auth.api.identity.GetPhoneNumberHintIntentRequest;
+import com.google.android.gms.auth.api.identity.Identity;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -25,14 +31,17 @@ import java.lang.ref.WeakReference;
 import java.util.Locale;
 
 /**
- * Capacitor bridge plugin exposing Android NotificationListenerService status,
- * permission settings, background TTS configuration, and queued background
- * payments to the BiAp Sound web app.
+ * Capacitor bridge plugin exposing:
+ * 1. Android NotificationListenerService status, permission settings, and events.
+ * 2. Chrome Custom Tab Google Sign-In + biapsound://auth-callback deep-link handoff.
+ * 3. Google Play Services SIM Phone Number Hint picker (zero runtime permissions).
  */
 @CapacitorPlugin(name = "PaymentAlert")
 public class PaymentAlertPlugin extends Plugin {
 
     private static WeakReference<PaymentAlertPlugin> activeInstance = new WeakReference<>(null);
+    private static JSObject pendingAuthPayload = null;
+    private static PluginCall pendingPhoneHintCall = null;
     private TextToSpeech testTts;
 
     @Override
@@ -63,6 +72,163 @@ public class PaymentAlertPlugin extends Plugin {
             return true;
         } catch (JSONException e) {
             return false;
+        }
+    }
+
+    public static void onPhoneNumberHintResult(Activity activity, int resultCode, Intent data) {
+        PluginCall call = pendingPhoneHintCall;
+        pendingPhoneHintCall = null;
+        if (call == null) return;
+
+        if (resultCode == Activity.RESULT_OK && data != null) {
+            try {
+                String phoneNumber = Identity.getSignInClient(activity)
+                    .getPhoneNumberFromIntent(data);
+                JSObject ret = new JSObject();
+                ret.put("phoneNumber", phoneNumber != null ? phoneNumber : "");
+                ret.put("cancelled", false);
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject("Unable to read selected SIM phone number: " + e.getMessage());
+            }
+        } else {
+            JSObject ret = new JSObject();
+            ret.put("phoneNumber", "");
+            ret.put("cancelled", true);
+            call.resolve(ret);
+        }
+    }
+
+    /**
+     * Parses biapsound://auth-callback#id_token=...&access_token=...&state=...
+     * invoked when Chrome Custom Tab finishes Google sign-in.
+     */
+    public static void handleAuthIntent(Intent intent) {
+        if (intent == null) return;
+        Uri data = intent.getData();
+        if (data == null) return;
+        if (!"biapsound".equalsIgnoreCase(data.getScheme())) return;
+        if (!"auth-callback".equalsIgnoreCase(data.getHost())) return;
+
+        // Clear intent data immediately so config changes cannot replay tokens
+        intent.setData(null);
+
+        String idToken = "";
+        String accessToken = "";
+        String state = "";
+        String error = "";
+
+        String fragment = data.getEncodedFragment();
+        String rawParams = (fragment != null && !fragment.isEmpty())
+            ? fragment
+            : data.getEncodedQuery();
+
+        if (rawParams != null && !rawParams.isEmpty()) {
+            String[] pairs = rawParams.split("&");
+            for (String pair : pairs) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                String key = Uri.decode(pair.substring(0, eq));
+                String val = Uri.decode(pair.substring(eq + 1));
+                if ("id_token".equals(key)) {
+                    idToken = val;
+                } else if ("access_token".equals(key)) {
+                    accessToken = val;
+                } else if ("state".equals(key)) {
+                    state = val;
+                } else if ("error".equals(key)) {
+                    error = val;
+                }
+            }
+        }
+
+        JSObject payload = new JSObject();
+        payload.put("idToken", idToken);
+        payload.put("accessToken", accessToken);
+        payload.put("state", state);
+        payload.put("error", error);
+
+        PaymentAlertPlugin plugin = activeInstance.get();
+        if (plugin != null && plugin.getBridge() != null) {
+            pendingAuthPayload = null;
+            plugin.notifyListeners("googleAuthCallback", payload, true);
+        } else {
+            pendingAuthPayload = payload;
+        }
+    }
+
+    @PluginMethod
+    public void pickSimPhoneNumber(PluginCall call) {
+        Activity activity = getActivity();
+        if (!(activity instanceof MainActivity)) {
+            call.reject("Android activity unavailable for SIM number picker.");
+            return;
+        }
+
+        pendingPhoneHintCall = call;
+
+        GetPhoneNumberHintIntentRequest request =
+            GetPhoneNumberHintIntentRequest.builder().build();
+
+        Identity.getSignInClient(activity)
+            .getPhoneNumberHintIntent(request)
+            .addOnSuccessListener(pendingIntent -> {
+                try {
+                    IntentSenderRequest senderRequest =
+                        new IntentSenderRequest.Builder(pendingIntent.getIntentSender()).build();
+                    ((MainActivity) activity).launchPhoneNumberHint(senderRequest);
+                } catch (Exception e) {
+                    PluginCall pending = pendingPhoneHintCall;
+                    pendingPhoneHintCall = null;
+                    if (pending != null) {
+                        pending.reject("Unable to launch SIM number picker: " + e.getMessage());
+                    }
+                }
+            })
+            .addOnFailureListener(e -> {
+                PluginCall pending = pendingPhoneHintCall;
+                pendingPhoneHintCall = null;
+                if (pending != null) {
+                    pending.reject("SIM number hint unavailable on this device. Please enter manually.");
+                }
+            });
+    }
+
+    @PluginMethod
+    public void openExternalAuth(PluginCall call) {
+        String url = call.getString("url", "");
+        if (url == null || !url.startsWith("https://")) {
+            call.reject("Valid HTTPS auth URL is required.");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            // Request Chrome Custom Tabs presentation without requiring extra Gradle dependencies
+            Bundle customTabsExtras = new Bundle();
+            customTabsExtras.putBinder("android.support.customtabs.extra.SESSION", null);
+            intent.putExtras(customTabsExtras);
+            intent.putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", 0xFF0F172A);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Unable to launch browser for Google sign-in: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void consumePendingAuth(PluginCall call) {
+        JSObject payload = pendingAuthPayload;
+        pendingAuthPayload = null;
+        if (payload != null) {
+            call.resolve(payload);
+        } else {
+            JSObject empty = new JSObject();
+            empty.put("idToken", "");
+            empty.put("accessToken", "");
+            empty.put("state", "");
+            empty.put("error", "");
+            call.resolve(empty);
         }
     }
 

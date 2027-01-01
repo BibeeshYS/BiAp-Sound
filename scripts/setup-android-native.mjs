@@ -68,5 +68,55 @@ if (!manifest.includes('PaymentNotificationListenerService')) {
   manifest = manifest.replace(/<\/application>/, `${serviceBlock}    </application>`);
 }
 
+if (!manifest.includes('android:scheme="biapsound"')) {
+  const deepLinkFilter = `
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="biapsound" android:host="auth-callback" />
+            </intent-filter>
+`;
+  manifest = manifest.replace(/<\/activity>/, `${deepLinkFilter}        </activity>`);
+}
+
 fs.writeFileSync(manifestPath, manifest, 'utf8');
-console.log('Patched AndroidManifest.xml with PaymentNotificationListenerService and TTS queries.');
+console.log('Patched AndroidManifest.xml with PaymentNotificationListenerService, TTS queries, and auth deep link.');
+
+// 3. Add Google Play Services Auth dependency for 1-tap SIM Phone Number Hint picker
+const buildGradlePath = path.join(root, 'android', 'app', 'build.gradle');
+if (fs.existsSync(buildGradlePath)) {
+  let gradle = fs.readFileSync(buildGradlePath, 'utf8');
+  if (!gradle.includes('play-services-auth')) {
+    gradle = gradle.replace(
+      /dependencies\s*\{/,
+      `dependencies {\n    implementation "com.google.android.gms:play-services-auth:21.3.0"`
+    );
+    fs.writeFileSync(buildGradlePath, gradle, 'utf8');
+    console.log('Added com.google.android.gms:play-services-auth:21.3.0 to android/app/build.gradle.');
+  }
+}
+
+// 4. Replace default Capacitor launcher icons with BiAp Sound logo
+const sourceResDir = path.join(root, 'android-native', 'res');
+const targetResDir = path.join(androidMainDir, 'res');
+if (fs.existsSync(sourceResDir)) {
+  for (const entry of fs.readdirSync(sourceResDir)) {
+    const srcFolder = path.join(sourceResDir, entry);
+    const dstFolder = path.join(targetResDir, entry);
+    if (fs.statSync(srcFolder).isDirectory()) {
+      fs.mkdirSync(dstFolder, { recursive: true });
+      for (const file of fs.readdirSync(srcFolder)) {
+        fs.copyFileSync(path.join(srcFolder, file), path.join(dstFolder, file));
+      }
+    }
+  }
+  const icBgPath = path.join(targetResDir, 'values', 'ic_launcher_background.xml');
+  fs.mkdirSync(path.dirname(icBgPath), { recursive: true });
+  fs.writeFileSync(
+    icBgPath,
+    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0F172A</color>\n</resources>\n`,
+    'utf8'
+  );
+  console.log('Installed BiAp Sound launcher icons into android/app/src/main/res.');
+}

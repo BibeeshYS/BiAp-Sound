@@ -1,5 +1,12 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithCredential,
+  signInWithPopup,
+  signOut,
+  type UserCredential,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore, initializeFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -79,6 +86,28 @@ export function handleFirestoreError(
 
 export async function signInWithGoogle() {
   return signInWithPopup(auth, googleProvider);
+}
+
+export function extractGoogleOAuthTokens(result: UserCredential): {
+  idToken: string;
+  accessToken: string;
+} {
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  return {
+    idToken: credential?.idToken || '',
+    accessToken: credential?.accessToken || '',
+  };
+}
+
+export async function signInWithGoogleTokens(idToken: string, accessToken: string) {
+  if (!idToken && !accessToken) {
+    throw new Error('Missing Google sign-in token.');
+  }
+  const credential = GoogleAuthProvider.credential(
+    idToken || null,
+    accessToken || null
+  );
+  return signInWithCredential(auth, credential);
 }
 
 export async function signOutMerchant() {
