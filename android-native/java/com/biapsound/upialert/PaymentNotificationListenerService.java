@@ -4,26 +4,35 @@ import android.app.Notification;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.text.DecimalFormat;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Queue;
 
 /**
  * Background Android NotificationListenerService for BiAp Sound.
- * Speaks verified incoming UPI and bank credit alerts aloud immediately—even
- * when the app is closed or the phone screen is locked—and queues records for
- * sync into the app's payment history.
+ * Speaks verified incoming UPI and bank credit alerts aloud immediately via
+ * Android's loud MEDIA stream (with AudioFocus + WakeLock + stale-TTS recovery)
+ * even when the app is closed or the phone screen is locked.
  */
 public class PaymentNotificationListenerService extends NotificationListenerService {
 
@@ -41,52 +50,155 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
 
     private static final long DEDUP_WINDOW_MS = 90_000L;
     private static final int MAX_PENDING_QUEUE = 50;
+    private static final long NOTIFICATION_SPEECH_DELAY_MS = 450L;
 
     private static final Map<String, Long> recentDedupMap = new HashMap<>();
 
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Queue<String> speechQueue = new ArrayDeque<>();
+
     private TextToSpeech tts;
     private volatile boolean ttsReady = false;
-    private String pendingPhraseToSpeak = null;
+    private volatile boolean ttsInitializing = false;
+    private int ttsRetryCount = 0;
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
 
     @Override
     public void onCreate() {
         super.onCreate();
-        initTts();
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        mainHandler.post(this::initTtsOnMainThread);
     }
 
     @Override
     public void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
+        releaseAudioFocus();
         if (tts != null) {
-            tts.stop();
-            tts.shutdown();
+            try {
+                tts.stop();
+                tts.shutdown();
+            } catch (Exception ignored) {
+                // Ignore teardown error
+            }
             tts = null;
         }
         ttsReady = false;
+        ttsInitializing = false;
         super.onDestroy();
     }
 
-    private void initTts() {
-        if (tts != null) return;
-        tts = new TextToSpeech(getApplicationContext(), status -> {
-            if (status == TextToSpeech.SUCCESS) {
+    private void initTtsOnMainThread() {
+        if (ttsReady && tts != null) return;
+        if (ttsInitializing) return;
+
+        ttsInitializing = true;
+        if (tts != null) {
+            try {
+                tts.shutdown();
+            } catch (Exception ignored) {
+                // Ignore
+            }
+            tts = null;
+        }
+
+        tts = new TextToSpeech(getApplicationContext(), status -> mainHandler.post(() -> {
+            ttsInitializing = false;
+            if (status == TextToSpeech.SUCCESS && tts != null) {
                 ttsReady = true;
                 configureTtsAudio();
-                if (pendingPhraseToSpeak != null) {
-                    String phrase = pendingPhraseToSpeak;
-                    pendingPhraseToSpeak = null;
-                    speakWithSettings(phrase);
-                }
+                flushSpeechQueueOnMainThread();
+            } else {
+                ttsReady = false;
+                tts = null;
             }
-        });
+        }));
     }
 
     private void configureTtsAudio() {
         if (tts == null) return;
         AudioAttributes attrs = new AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+            .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build();
         tts.setAudioAttributes(attrs);
+
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override
+            public void onStart(String utteranceId) {
+                // Spoken utterance started
+            }
+
+            @Override
+            public void onDone(String utteranceId) {
+                mainHandler.post(() -> releaseAudioFocus());
+            }
+
+            @Override
+            public void onError(String utteranceId) {
+                mainHandler.post(() -> releaseAudioFocus());
+            }
+        });
+    }
+
+    private void requestTransientAudioFocus() {
+        if (audioManager == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build();
+                audioFocusRequest = new AudioFocusRequest.Builder(
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                )
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(false)
+                    .build();
+                audioManager.requestAudioFocus(audioFocusRequest);
+            } else {
+                audioManager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                );
+            }
+        } catch (Exception ignored) {
+            // Best-effort audio focus
+        }
+    }
+
+    private void releaseAudioFocus() {
+        if (audioManager == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (audioFocusRequest != null) {
+                    audioManager.abandonAudioFocusRequest(audioFocusRequest);
+                    audioFocusRequest = null;
+                }
+            } else {
+                audioManager.abandonAudioFocus(null);
+            }
+        } catch (Exception ignored) {
+            // Best-effort release
+        }
+    }
+
+    private void acquireShortWakeLock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                PowerManager.WakeLock wl = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "BiApSound:PaymentVoiceWakeLock"
+                );
+                wl.setReferenceCounted(false);
+                wl.acquire(10_000L);
+            }
+        } catch (Exception ignored) {
+            // Ignore if WakeLock unavailable
+        }
     }
 
     @Override
@@ -138,12 +250,75 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         if (isDuplicate(parsed.dedupKey)) return;
 
         String phrase = buildLocalizedPhrase(parsed, prefs);
-        speakWithSettings(phrase);
 
-        JSONObject payload = toJson(parsed, sbn.getPostTime());
+        // Keep CPU awake briefly and delay slightly so the incoming SMS/UPI ding finishes first
+        acquireShortWakeLock();
+        mainHandler.postDelayed(() -> enqueueAndSpeakOnMainThread(phrase), NOTIFICATION_SPEECH_DELAY_MS);
+
+        JSONObject payload = toJson(parsed, sbn.getPostTime(), true);
         boolean deliveredLive = PaymentAlertPlugin.emitLivePayment(payload);
         if (!deliveredLive) {
             enqueuePendingPayment(prefs, payload);
+        }
+    }
+
+    private void enqueueAndSpeakOnMainThread(String phrase) {
+        if (phrase == null || phrase.trim().isEmpty()) return;
+        speechQueue.offer(phrase);
+        if (!ttsReady || tts == null) {
+            initTtsOnMainThread();
+            return;
+        }
+        flushSpeechQueueOnMainThread();
+    }
+
+    private void flushSpeechQueueOnMainThread() {
+        if (!ttsReady || tts == null) return;
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String langTag = prefs.getString(KEY_LANGUAGE, "en-IN");
+        float rate = prefs.getFloat(KEY_VOICE_RATE, 1.0f);
+        float volume = prefs.getFloat(KEY_VOICE_VOLUME, 1.0f);
+
+        Locale locale = Locale.forLanguageTag(langTag);
+        int langRes = tts.setLanguage(locale);
+        if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+            tts.setLanguage(Locale.forLanguageTag("en-IN"));
+        }
+
+        tts.setSpeechRate(Math.max(0.75f, Math.min(1.35f, rate)));
+
+        Bundle params = new Bundle();
+        params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, Math.max(0.2f, Math.min(1.0f, volume)));
+
+        while (!speechQueue.isEmpty()) {
+            String nextPhrase = speechQueue.peek();
+            if (nextPhrase == null) {
+                speechQueue.poll();
+                continue;
+            }
+            requestTransientAudioFocus();
+            int speakResult = tts.speak(
+                nextPhrase,
+                TextToSpeech.QUEUE_ADD,
+                params,
+                "biapsound_" + System.currentTimeMillis()
+            );
+            if (speakResult == TextToSpeech.SUCCESS) {
+                speechQueue.poll();
+                ttsRetryCount = 0;
+            } else if (ttsRetryCount < 2) {
+                // TTS engine binder went stale; re-initialize and retry queued phrase
+                ttsRetryCount += 1;
+                ttsReady = false;
+                initTtsOnMainThread();
+                break;
+            } else {
+                // Drop phrase after bounded retries so queue never loops forever
+                speechQueue.poll();
+                ttsRetryCount = 0;
+            }
         }
     }
 
@@ -161,38 +336,6 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         }
         recentDedupMap.put(dedupKey, now);
         return false;
-    }
-
-    private void speakWithSettings(String phrase) {
-        if (phrase == null || phrase.trim().isEmpty()) return;
-        if (!ttsReady || tts == null) {
-            pendingPhraseToSpeak = phrase;
-            initTts();
-            return;
-        }
-
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        String langTag = prefs.getString(KEY_LANGUAGE, "en-IN");
-        float rate = prefs.getFloat(KEY_VOICE_RATE, 1.0f);
-        float volume = prefs.getFloat(KEY_VOICE_VOLUME, 1.0f);
-
-        Locale locale = Locale.forLanguageTag(langTag);
-        int langRes = tts.setLanguage(locale);
-        if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-            tts.setLanguage(Locale.forLanguageTag("en-IN"));
-        }
-
-        tts.setSpeechRate(Math.max(0.75f, Math.min(1.35f, rate)));
-
-        Bundle params = new Bundle();
-        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, Math.max(0.1f, Math.min(1.0f, volume)));
-
-        tts.speak(
-            phrase,
-            TextToSpeech.QUEUE_ADD,
-            params,
-            "biapsound_" + System.currentTimeMillis()
-        );
     }
 
     public static String buildLocalizedPhrase(
@@ -281,7 +424,11 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         return new DecimalFormat("0.##").format(amount);
     }
 
-    private static JSONObject toJson(PaymentNotificationParser.ParsedPayment p, long timestamp) {
+    private static JSONObject toJson(
+        PaymentNotificationParser.ParsedPayment p,
+        long timestamp,
+        boolean alreadySpoken
+    ) {
         JSONObject obj = new JSONObject();
         try {
             obj.put("amount", p.amount);
@@ -291,7 +438,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             obj.put("sourceType", p.sourceType);
             obj.put("rawText", p.rawText);
             obj.put("timestamp", timestamp > 0 ? timestamp : System.currentTimeMillis());
-            obj.put("alreadySpoken", true);
+            obj.put("alreadySpoken", alreadySpoken);
         } catch (JSONException ignored) {
             // Safe static keys
         }

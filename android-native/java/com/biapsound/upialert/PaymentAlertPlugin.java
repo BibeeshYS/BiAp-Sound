@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -362,7 +363,7 @@ public class PaymentAlertPlugin extends Plugin {
             if (status == TextToSpeech.SUCCESS && testTts != null) {
                 testTts.setAudioAttributes(
                     new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 );
@@ -372,7 +373,8 @@ public class PaymentAlertPlugin extends Plugin {
                 }
                 testTts.setSpeechRate(Math.max(0.75f, Math.min(1.35f, rate)));
                 Bundle params = new Bundle();
-                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, Math.max(0.1f, Math.min(1.0f, volume)));
+                params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, Math.max(0.2f, Math.min(1.0f, volume)));
                 testTts.speak(phrase, TextToSpeech.QUEUE_FLUSH, params, "biapsound_test");
             }
         });
