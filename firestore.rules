@@ -530,7 +530,7 @@ service cloud.firestore {
     match /rechargeRequests/{requestId} {
       allow get: if isSignedIn()
         && isValidId(requestId)
-        && (existing().sellerId == request.auth.uid || isOwnerAdmin());
+        && (isOwnerAdmin() || (resource != null && existing().sellerId == request.auth.uid));
 
       allow list: if isSignedIn()
         && (existing().sellerId == request.auth.uid || isOwnerAdmin());
@@ -771,8 +771,10 @@ service cloud.firestore {
           && isValidId(merchantId)
           && isValidId(paymentId)
           && (merchantId == request.auth.uid || isApprovedCounterDevice(merchantId))
-          && existing().ownerId == merchantId
-          && existing().merchantId == merchantId
+          && (
+            resource == null
+            || (existing().ownerId == merchantId && existing().merchantId == merchantId)
+          )
           && parentMerchantOwned();
 
         allow list: if isSignedIn()
