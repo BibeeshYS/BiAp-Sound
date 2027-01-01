@@ -32,7 +32,10 @@ import {
   verifyReceivedSms,
 } from '../lib/upiSmsParser';
 import type { ActiveVoiceState } from '../lib/voiceEngine';
-import type { NativeAlertStatus } from '../lib/nativePaymentAlert';
+import type {
+  NativeAlertStatus,
+  NativeVoiceTestResult,
+} from '../lib/nativePaymentAlert';
 
 interface SoundboxViewProps {
   profile: MerchantProfile;
@@ -45,7 +48,7 @@ interface SoundboxViewProps {
   onClearSharedSms: () => void;
   onOpenNotificationAccess: () => Promise<void>;
   onToggleNativeSource: (key: 'allowUpiApps' | 'allowBankSms', value: boolean) => Promise<void>;
-  onTestNativeVoice: () => Promise<void>;
+  onTestNativeVoice: () => Promise<NativeVoiceTestResult | null>;
   onToggleSpeaker: () => void;
   onQuickLanguageChange: (lang: VoiceLanguageCode) => Promise<void>;
   onRecordPayment: (input: CreatePaymentInput) => Promise<void>;
@@ -86,6 +89,8 @@ export function SoundboxView({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [testingNativeVoice, setTestingNativeVoice] = useState<boolean>(false);
+  const [nativeVoiceDiag, setNativeVoiceDiag] = useState<NativeVoiceTestResult | null>(null);
 
   const existingRefs = useMemo(() => {
     const set = new Set<string>();
@@ -506,18 +511,52 @@ export function SoundboxView({
             {nativeStatus.isNativeAndroid ? (
               <div className="space-y-4">
                 {nativeStatus.hasPermission ? (
-                  <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                      <span>Notification Access active — speaks automatically even when screen is off</span>
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                        <span>Notification Access active — speaks automatically even when screen is off</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={testingNativeVoice}
+                        onClick={async () => {
+                          setTestingNativeVoice(true);
+                          try {
+                            const res = await onTestNativeVoice();
+                            setNativeVoiceDiag(res);
+                          } finally {
+                            setTestingNativeVoice(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 text-xs font-semibold text-emerald-900 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-100 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer min-h-[36px]"
+                      >
+                        {testingNativeVoice ? 'Testing...' : 'Test Background Voice'}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void onTestNativeVoice()}
-                      className="px-3 py-1.5 text-xs font-semibold text-emerald-900 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap cursor-pointer min-h-[36px]"
-                    >
-                      Test Background Voice
-                    </button>
+
+                    {nativeVoiceDiag && (
+                      <p
+                        role="status"
+                        className={`text-xs px-3 py-2 rounded-lg border leading-relaxed ${
+                          nativeVoiceDiag.mediaVolumePercent === 0
+                            ? 'bg-amber-50 border-amber-200 text-amber-950 font-medium'
+                            : !nativeVoiceDiag.ok
+                              ? 'bg-red-50 border-red-200 text-red-900 font-medium'
+                              : nativeVoiceDiag.usedFallbackEnglish
+                                ? 'bg-amber-50 border-amber-200 text-amber-950'
+                                : 'bg-slate-50 border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {nativeVoiceDiag.mediaVolumePercent === 0
+                          ? `Phone Media Volume is 0% — press Volume Up to hear payment alerts (${nativeVoiceDiag.status}).`
+                          : !nativeVoiceDiag.ok
+                            ? `Android voice issue (${nativeVoiceDiag.status}) · Media Vol ${nativeVoiceDiag.mediaVolumePercent}%. Check Android Settings → Text-to-Speech → Speech Services by Google.`
+                            : nativeVoiceDiag.usedFallbackEnglish
+                              ? `Spoke in English (${nativeVoiceDiag.resolvedLanguage}) because ${nativeVoiceDiag.requestedLanguage} Android voice pack is not downloaded · Media Vol ${nativeVoiceDiag.mediaVolumePercent}%.`
+                              : `Android voice OK · ${nativeVoiceDiag.resolvedLanguage} · Media Vol ${nativeVoiceDiag.mediaVolumePercent}%.`}
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <div className="space-y-3 p-4 rounded-xl bg-amber-50 border border-amber-200">

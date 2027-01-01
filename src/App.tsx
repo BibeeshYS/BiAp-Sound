@@ -34,6 +34,7 @@ import {
 import {
   addNativeAuthListener,
   addNativePaymentListener,
+  addNativeSpeechFallbackListener,
   consumePendingNativeAuth,
   drainPendingNativePayments,
   getNativeAlertStatus,
@@ -45,6 +46,7 @@ import {
   type NativeAlertStatus,
   type NativeAuthCallbackPayload,
   type NativeDetectedPayment,
+  type NativeVoiceTestResult,
 } from './lib/nativePaymentAlert';
 import {
   formatMoney,
@@ -390,6 +392,22 @@ function ConsoleApp() {
     const removeListener = addNativePaymentListener((item) => {
       void ingestNativePayment(item);
     });
+    const removeFallbackListener = addNativeSpeechFallbackListener((item) => {
+      const currentProfile = profileRef.current;
+      if (!currentProfile || !speakerEnabledRef.current) return;
+      if (!Number.isFinite(item.amount) || item.amount <= 0) return;
+      voiceEngine.enqueue(
+        {
+          id: item.referenceId || `fallback-${item.timestamp || Date.now()}`,
+          amount: item.amount,
+          currency: 'INR',
+          method: 'upi',
+          provider: item.provider || 'UPI',
+          payerName: item.payerName || '',
+        },
+        buildVoicePrefs(currentProfile)
+      );
+    });
 
     const onResume = () => {
       if (document.visibilityState === 'visible') {
@@ -400,9 +418,10 @@ function ConsoleApp() {
 
     return () => {
       removeListener();
+      removeFallbackListener();
       document.removeEventListener('visibilitychange', onResume);
     };
-  }, [uid, profile?.registrationComplete, ingestNativePayment]);
+  }, [uid, profile?.registrationComplete, ingestNativePayment, buildVoicePrefs]);
 
   // Handle Google Sign-In callback returning from Chrome Custom Tab into the Android APK
   const completeNativeAuthCallback = useCallback(
@@ -644,11 +663,12 @@ function ConsoleApp() {
     []
   );
 
-  const handleTestNativeVoice = useCallback(async () => {
-    const usedNative = await testNativeBackgroundVoice();
-    if (!usedNative) {
+  const handleTestNativeVoice = useCallback(async (): Promise<NativeVoiceTestResult | null> => {
+    const result = await testNativeBackgroundVoice();
+    if (!result) {
       handleTestAlert();
     }
+    return result;
   }, [handleTestAlert]);
 
   if (!authReady) {

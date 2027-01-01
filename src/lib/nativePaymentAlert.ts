@@ -39,6 +39,16 @@ export interface NativeAuthCallbackPayload {
   error: string;
 }
 
+export interface NativeVoiceTestResult {
+  ok: boolean;
+  status: string;
+  requestedLanguage: string;
+  resolvedLanguage: string;
+  usedFallbackEnglish: boolean;
+  mediaVolumePercent: number;
+  phrase: string;
+}
+
 interface CapacitorPluginHandle {
   remove: () => Promise<void> | void;
 }
@@ -51,9 +61,9 @@ interface PaymentAlertCapacitorPlugin {
   pickSimPhoneNumber: () => Promise<{ phoneNumber: string; cancelled: boolean }>;
   updateConfig: (config: NativeAlertConfig) => Promise<void>;
   drainPendingPayments: () => Promise<{ payments: NativeDetectedPayment[] }>;
-  testNativeVoice: () => Promise<void>;
+  testNativeVoice: () => Promise<NativeVoiceTestResult>;
   addListener?: (
-    eventName: 'paymentDetected' | 'googleAuthCallback',
+    eventName: 'paymentDetected' | 'paymentSpeechFallback' | 'googleAuthCallback',
     callback: (payload: never) => void
   ) => Promise<CapacitorPluginHandle> | CapacitorPluginHandle;
 }
@@ -140,14 +150,31 @@ export async function drainPendingNativePayments(): Promise<NativeDetectedPaymen
   }
 }
 
-export async function testNativeBackgroundVoice(): Promise<boolean> {
+export async function testNativeBackgroundVoice(): Promise<NativeVoiceTestResult | null> {
   const plugin = getPlugin();
-  if (!plugin) return false;
+  if (!plugin) return null;
   try {
-    await plugin.testNativeVoice();
-    return true;
+    const res = await plugin.testNativeVoice();
+    return {
+      ok: Boolean(res?.ok),
+      status: res?.status || (res?.ok ? 'spoken' : 'unknown'),
+      requestedLanguage: res?.requestedLanguage || 'en-IN',
+      resolvedLanguage: res?.resolvedLanguage || '',
+      usedFallbackEnglish: Boolean(res?.usedFallbackEnglish),
+      mediaVolumePercent:
+        typeof res?.mediaVolumePercent === 'number' ? res.mediaVolumePercent : 100,
+      phrase: res?.phrase || '',
+    };
   } catch {
-    return false;
+    return {
+      ok: false,
+      status: 'bridge_error',
+      requestedLanguage: 'en-IN',
+      resolvedLanguage: '',
+      usedFallbackEnglish: false,
+      mediaVolumePercent: 100,
+      phrase: '',
+    };
   }
 }
 
@@ -165,6 +192,43 @@ export function addNativePaymentListener(
   try {
     const maybePromise = plugin.addListener(
       'paymentDetected',
+      callback as (payload: never) => void
+    );
+    if (maybePromise && typeof (maybePromise as Promise<CapacitorPluginHandle>).then === 'function') {
+      void (maybePromise as Promise<CapacitorPluginHandle>).then((h) => {
+        if (removed) {
+          void h?.remove?.();
+        } else {
+          handle = h;
+        }
+      });
+    } else {
+      handle = maybePromise as CapacitorPluginHandle;
+    }
+  } catch {
+    return () => {};
+  }
+
+  return () => {
+    removed = true;
+    void handle?.remove?.();
+  };
+}
+
+export function addNativeSpeechFallbackListener(
+  callback: (payment: NativeDetectedPayment) => void
+): () => void {
+  const plugin = getPlugin();
+  if (!plugin?.addListener) {
+    return () => {};
+  }
+
+  let removed = false;
+  let handle: CapacitorPluginHandle | null = null;
+
+  try {
+    const maybePromise = plugin.addListener(
+      'paymentSpeechFallback',
       callback as (payload: never) => void
     );
     if (maybePromise && typeof (maybePromise as Promise<CapacitorPluginHandle>).then === 'function') {
