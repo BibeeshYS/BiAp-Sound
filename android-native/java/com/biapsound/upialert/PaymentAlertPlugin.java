@@ -224,7 +224,7 @@ public class PaymentAlertPlugin extends Plugin {
                 PluginCall pending = pendingPhoneHintCall;
                 pendingPhoneHintCall = null;
                 if (pending != null) {
-                    pending.reject("SIM number hint unavailable on this device. Please enter manually.");
+                    pending.reject("SIM number picker unavailable. Ensure an active SIM card is inserted and try Pick SIM again.");
                 }
             });
     }

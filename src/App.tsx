@@ -146,14 +146,14 @@ function ConsoleApp() {
   });
   const [voiceState, setVoiceState] = useState<ActiveVoiceState>(voiceEngine.getState());
   const [mutedArrivalBanner, setMutedArrivalBanner] = useState<PaymentRecord | null>(null);
-  const [nativeStatus, setNativeStatus] = useState<NativeAlertStatus>({
-    isNativeAndroid: false,
+  const [nativeStatus, setNativeStatus] = useState<NativeAlertStatus>(() => ({
+    isNativeAndroid: isNativeAndroidApp(),
     hasPermission: false,
     enabled: true,
     allowUpiApps: true,
     allowBankSms: true,
     pendingCount: 0,
-  });
+  }));
 
   const announcedIdsRef = useRef<Set<string>>(new Set());
   const suppressWebVoiceRefsRef = useRef<Set<string>>(new Set());
@@ -785,7 +785,7 @@ function ConsoleApp() {
       </aside>
 
       {/* Main Content Area */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0 pb-20 lg:pb-0">
+      <div className="flex-1 lg:pl-64 flex flex-col min-w-0 pb-[calc(5rem+env(safe-area-inset-bottom))] lg:pb-0">
         {/* Compact Top Bar (48px mobile / 64px desktop — keeps mobile sticky under 15%) */}
         <header className="h-12 lg:h-16 bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-20">
           <div className="flex items-center gap-2 text-sm min-w-0">
@@ -905,10 +905,10 @@ function ConsoleApp() {
         </main>
       </div>
 
-      {/* Android Mobile Bottom Tab Bar (Thumb-Zone Navigation, 56px height) */}
+      {/* Android Mobile Bottom Tab Bar (Thumb-Zone Navigation, 56px + safe-area inset) */}
       <nav
         aria-label="Mobile bottom navigation"
-        className="fixed bottom-0 left-0 right-0 z-30 lg:hidden bg-white/95 backdrop-blur-md border-t border-slate-200"
+        className="fixed bottom-0 left-0 right-0 z-30 lg:hidden bg-white/95 backdrop-blur-md border-t border-slate-200 pb-[env(safe-area-inset-bottom)]"
       >
         <div className="grid grid-cols-3 h-14 max-w-lg mx-auto">
           {NAV_ITEMS.map((item) => {

@@ -24,6 +24,7 @@ import { verifyReceivedSms } from '../lib/upiSmsParser';
 import {
   addNativePaymentListener,
   drainPendingNativePayments,
+  isNativeAndroidApp,
   pickSimPhoneNumber,
   syncNativeAlertConfig,
   type NativeAlertStatus,
@@ -80,6 +81,8 @@ export function SellerRegistrationView({
   const [simPickedNote, setSimPickedNote] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const isAndroidPickerAvailable = nativeStatus.isNativeAndroid || isNativeAndroidApp();
 
   const normalizedMobile = useMemo(() => {
     const trimmed = mobileNumber.trim();
@@ -298,7 +301,7 @@ export function SellerRegistrationView({
       setError(
         err instanceof Error
           ? err.message
-          : 'Unable to read SIM phone number. Please enter manually.'
+          : 'Unable to read SIM phone number. Ensure an active SIM is inserted and tap Pick SIM again.'
       );
     } finally {
       setPickingSim(false);
@@ -339,7 +342,11 @@ export function SellerRegistrationView({
     setError(null);
 
     if (!isMobileValid) {
-      setError('Enter a valid 10-digit mobile number (e.g. 9876543210 or +919876543210).');
+      setError(
+        isAndroidPickerAvailable
+          ? 'Tap Pick SIM to select your mobile number from your phone SIM.'
+          : 'Enter a valid 10-digit mobile number (e.g. 9876543210 or +919876543210).'
+      );
       return;
     }
 
@@ -418,7 +425,7 @@ export function SellerRegistrationView({
         </div>
       </header>
 
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-8 lg:py-12">
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 pt-8 pb-[calc(2.5rem+env(safe-area-inset-bottom))] lg:py-12">
         {/* Clean 2-step indicator (unboxed text, zero pills) */}
         <div className="flex items-center gap-2.5 text-xs text-slate-500 mb-6">
           <span className={step === 'details' ? 'font-semibold text-slate-900' : 'text-emerald-700 font-medium'}>
@@ -451,35 +458,59 @@ export function SellerRegistrationView({
                       <input
                         id="reg-mobile"
                         type="tel"
-                        inputMode="tel"
+                        inputMode={isAndroidPickerAvailable ? 'none' : 'tel'}
                         required
-                        autoFocus
+                        readOnly={isAndroidPickerAvailable}
                         maxLength={VALIDATION.MOBILE_MAX}
                         value={mobileNumber}
+                        onClick={() => {
+                          if (isAndroidPickerAvailable && !pickingSim) {
+                            void handlePickSimNumber();
+                          }
+                        }}
                         onChange={(e) => {
+                          if (isAndroidPickerAvailable) return;
                           setMobileNumber(e.target.value);
                           setSimPickedNote(null);
                         }}
-                        placeholder="e.g. 9876543210 or +919876543210"
-                        className="flex-1 min-w-0 px-3.5 py-3 font-mono text-base text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-emerald-600"
+                        placeholder={
+                          isAndroidPickerAvailable
+                            ? 'Tap Pick SIM to select your mobile number'
+                            : 'e.g. 9876543210 or +919876543210'
+                        }
+                        className={`flex-1 min-w-0 px-3.5 py-3 font-mono text-base text-slate-900 border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600 ${
+                          isAndroidPickerAvailable
+                            ? 'bg-slate-100 cursor-pointer select-none'
+                            : 'bg-slate-50 focus:bg-white'
+                        }`}
                       />
-                      {nativeStatus.isNativeAndroid && (
+                      {isAndroidPickerAvailable && (
                         <button
                           type="button"
                           disabled={pickingSim}
                           onClick={() => void handlePickSimNumber()}
-                          className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-slate-900 bg-slate-100 border border-slate-200 rounded-xl hover:bg-slate-200 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[48px]"
+                          className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-xl hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[48px]"
                         >
-                          <Smartphone className="w-4 h-4 text-emerald-600 shrink-0" />
-                          <span>{pickingSim ? 'Loading...' : 'Pick SIM'}</span>
+                          <Smartphone className="w-4 h-4 text-emerald-400 shrink-0" />
+                          <span>
+                            {pickingSim
+                              ? 'Loading...'
+                              : isMobileValid
+                                ? 'Change SIM'
+                                : 'Pick SIM'}
+                          </span>
                         </button>
                       )}
                     </div>
-                    {simPickedNote && (
+                    {simPickedNote ? (
                       <p className="text-xs text-emerald-700 font-medium mt-1.5">
                         {simPickedNote}
                       </p>
-                    )}
+                    ) : isAndroidPickerAvailable ? (
+                      <p className="text-xs text-slate-500 mt-1.5">
+                        Selected directly from your phone&apos;s SIM card. Manual typing is disabled.
+                      </p>
+                    ) : null}
                   </div>
 
                   <div>
