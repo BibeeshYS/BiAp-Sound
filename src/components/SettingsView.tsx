@@ -139,8 +139,12 @@ export function SettingsView({
     }
 
     const normalizedMobile = normalizeMobileNumber(mobileNumber);
-    if (normalizedMobile && (normalizedMobile.length < 10 || !VALIDATION.MOBILE_REGEX.test(normalizedMobile))) {
-      setError('Enter a valid 10 to 15 digit mobile number, or leave it blank.');
+    if (
+      !normalizedMobile ||
+      normalizedMobile.replace(/\D/g, '').length < 10 ||
+      !VALIDATION.MOBILE_REGEX.test(normalizedMobile)
+    ) {
+      setError('Enter a valid 10 to 15 digit mobile number.');
       return;
     }
 
@@ -205,11 +209,12 @@ export function SettingsView({
 
           <div>
             <label htmlFor="settings-mobile" className="block text-xs font-medium text-slate-700 mb-1.5">
-              Mobile Number (optional)
+              Mobile Number
             </label>
             <input
               id="settings-mobile"
               type="tel"
+              required
               maxLength={VALIDATION.MOBILE_MAX}
               value={mobileNumber}
               onChange={(e) => setMobileNumber(e.target.value)}

@@ -47,6 +47,7 @@ interface SoundboxViewProps {
   nativeStatus: NativeAlertStatus;
   onClearSharedSms: () => void;
   onOpenNotificationAccess: () => Promise<void>;
+  onRequestSmsPermission: () => Promise<void>;
   onToggleNativeSource: (key: 'allowUpiApps' | 'allowBankSms', value: boolean) => Promise<void>;
   onTestNativeVoice: () => Promise<NativeVoiceTestResult | null>;
   onToggleSpeaker: () => void;
@@ -70,6 +71,7 @@ export function SoundboxView({
   nativeStatus,
   onClearSharedSms,
   onOpenNotificationAccess,
+  onRequestSmsPermission,
   onToggleNativeSource,
   onTestNativeVoice,
   onToggleSpeaker,
@@ -510,6 +512,27 @@ export function SoundboxView({
 
             {nativeStatus.isNativeAndroid ? (
               <div className="space-y-4">
+                {nativeStatus.hasSmsPermission ? (
+                  <div className="flex items-center gap-2 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-900">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span>Direct Bank SMS Reader active — reads real-time bank credit SMS immediately</span>
+                  </div>
+                ) : (
+                  <div className="space-y-3 p-4 rounded-xl bg-amber-50 border border-amber-200">
+                    <p className="text-xs font-medium text-amber-950 leading-relaxed">
+                      Allow <strong>Direct Bank SMS Reader</strong> so BiAp Sound reads incoming bank UPI credit SMS immediately in real time—even if SMS notifications are hidden or muted.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void onRequestSmsPermission()}
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 transition-colors whitespace-nowrap cursor-pointer min-h-[48px]"
+                    >
+                      <BellRing className="w-4 h-4 shrink-0" />
+                      <span>Allow Real-Time Bank SMS Access</span>
+                    </button>
+                  </div>
+                )}
+
                 {nativeStatus.hasPermission ? (
                   <div className="space-y-2.5">
                     {nativeStatus.serviceConnected === false && (

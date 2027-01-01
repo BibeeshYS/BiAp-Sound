@@ -35,6 +35,7 @@ interface SellerRegistrationViewProps {
   userEmail?: string | null;
   nativeStatus: NativeAlertStatus;
   onOpenNotificationAccess: () => Promise<void>;
+  onRequestSmsPermission: () => Promise<void>;
   onCompleteRegistration: (data: {
     shopName: string;
     mobileNumber: string;
@@ -55,6 +56,7 @@ export function SellerRegistrationView({
   userEmail,
   nativeStatus,
   onOpenNotificationAccess,
+  onRequestSmsPermission,
   onCompleteRegistration,
   onSignOut,
 }: SellerRegistrationViewProps) {
@@ -684,30 +686,48 @@ export function SellerRegistrationView({
                     </p>
                   </div>
                 ) : nativeStatus.isNativeAndroid ? (
-                  nativeStatus.hasPermission ? (
-                    <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-1">
-                      <p className="text-xs font-semibold text-emerald-900">
-                        Waiting for live ₹1 UPI / Bank notification...
-                      </p>
-                      <p className="text-xs text-emerald-800 leading-relaxed">
-                        Send ₹1 using the QR code. This screen will verify automatically the moment your bank or UPI app notifies you.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 space-y-3">
-                      <p className="text-xs font-medium text-amber-950 leading-relaxed">
-                        Turn on <strong>Notification Access</strong> so BiAp Sound can auto-detect the ₹1 payment immediately (or paste the ₹1 credit SMS below).
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => void onOpenNotificationAccess()}
-                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-xl hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer min-h-[44px]"
-                      >
-                        <Settings className="w-4 h-4 shrink-0" />
-                        <span>Enable Notification Access</span>
-                      </button>
-                    </div>
-                  )
+                  <div className="space-y-3">
+                    {!nativeStatus.hasSmsPermission && (
+                      <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 space-y-3">
+                        <p className="text-xs font-medium text-amber-950 leading-relaxed">
+                          Allow <strong>Direct Bank SMS Reader</strong> so BiAp Sound auto-detects the ₹1 bank credit SMS immediately in real time.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void onRequestSmsPermission()}
+                          className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 transition-colors whitespace-nowrap cursor-pointer min-h-[44px]"
+                        >
+                          <ShieldCheck className="w-4 h-4 shrink-0" />
+                          <span>Allow Real-Time Bank SMS Access</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {nativeStatus.hasSmsPermission || nativeStatus.hasPermission ? (
+                      <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-1">
+                        <p className="text-xs font-semibold text-emerald-900">
+                          Waiting for live ₹1 UPI / Bank credit...
+                        </p>
+                        <p className="text-xs text-emerald-800 leading-relaxed">
+                          Send ₹1 using the QR code. This screen will verify automatically the moment your bank SMS or UPI notification arrives.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                        <p className="text-xs font-medium text-slate-700 leading-relaxed">
+                          You can also turn on <strong>Notification Access</strong> for UPI apps (GPay, PhonePe, Paytm), or paste the ₹1 credit SMS below.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void onOpenNotificationAccess()}
+                          className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-xl hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer min-h-[44px]"
+                        >
+                          <Settings className="w-4 h-4 shrink-0" />
+                          <span>Enable Notification Access</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
                     Scan the ₹1 QR code from any UPI app. After ₹1 is credited to your bank account, paste the received bank credit SMS below to finish verification.

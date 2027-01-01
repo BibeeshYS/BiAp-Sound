@@ -184,18 +184,18 @@ export async function updateMerchantProfile(
 
   if (updates.currency) sanitized.currency = updates.currency;
   if (updates.language) sanitized.language = updates.language;
-  if (typeof updates.voiceRate === 'number') {
+  if (typeof updates.voiceRate === 'number' && Number.isFinite(updates.voiceRate)) {
     sanitized.voiceRate = Number(
       clamp(updates.voiceRate, VALIDATION.VOICE_RATE_MIN, VALIDATION.VOICE_RATE_MAX).toFixed(2)
     );
   }
-  if (typeof updates.voiceVolume === 'number') {
+  if (typeof updates.voiceVolume === 'number' && Number.isFinite(updates.voiceVolume)) {
     sanitized.voiceVolume = Number(clamp(updates.voiceVolume, 0, 1).toFixed(2));
   }
   if (updates.chimeStyle) sanitized.chimeStyle = updates.chimeStyle;
   if (typeof updates.announcePayer === 'boolean') sanitized.announcePayer = updates.announcePayer;
   if (typeof updates.announceMethod === 'boolean') sanitized.announceMethod = updates.announceMethod;
-  if (typeof updates.minAlertAmount === 'number') {
+  if (typeof updates.minAlertAmount === 'number' && Number.isFinite(updates.minAlertAmount)) {
     sanitized.minAlertAmount = Math.round(clamp(updates.minAlertAmount, 0, VALIDATION.MIN_ALERT_MAX));
   }
 

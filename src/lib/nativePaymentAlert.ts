@@ -3,8 +3,10 @@ import type { VoiceLanguageCode } from '../types';
 export interface NativeAlertStatus {
   isNativeAndroid: boolean;
   hasPermission: boolean;
+  hasSmsPermission?: boolean;
   serviceConnected?: boolean;
   lastReaderEvent?: string;
+  lastSmsEvent?: string;
   enabled: boolean;
   allowUpiApps: boolean;
   allowBankSms: boolean;
@@ -69,6 +71,7 @@ interface CapacitorPluginHandle {
 
 interface PaymentAlertCapacitorPlugin {
   getStatus: () => Promise<NativeAlertStatus>;
+  requestSmsPermission?: () => Promise<{ granted: boolean }>;
   openNotificationAccessSettings: () => Promise<void>;
   openExternalAuth: (options: { url: string }) => Promise<void>;
   consumePendingAuth: () => Promise<NativeAuthCallbackPayload>;
@@ -136,6 +139,17 @@ export async function getNativeAlertStatus(): Promise<NativeAlertStatus> {
       allowBankSms: true,
       pendingCount: 0,
     };
+  }
+}
+
+export async function requestNativeSmsPermission(): Promise<boolean> {
+  const plugin = getPlugin();
+  if (!plugin?.requestSmsPermission) return false;
+  try {
+    const res = await plugin.requestSmsPermission();
+    return Boolean(res?.granted);
+  } catch {
+    return false;
   }
 }
 

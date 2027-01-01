@@ -42,6 +42,21 @@ if (!manifest.includes('android.permission.WAKE_LOCK')) {
   }
 }
 
+if (!manifest.includes('android.permission.RECEIVE_SMS')) {
+  const smsPermBlock = `<uses-permission android:name="android.permission.RECEIVE_SMS" />\n    <uses-feature android:name="android.hardware.telephony" android:required="false" />`;
+  if (/<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/.test(manifest)) {
+    manifest = manifest.replace(
+      /<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/,
+      `<uses-permission android:name="android.permission.INTERNET" />\n    ${smsPermBlock}`
+    );
+  } else {
+    manifest = manifest.replace(
+      /<application\b/,
+      `    ${smsPermBlock}\n\n    <application`
+    );
+  }
+}
+
 if (!manifest.includes('android.intent.action.TTS_SERVICE')) {
   const ttsQueryBlock = `
     <queries>
@@ -68,6 +83,20 @@ if (!manifest.includes('PaymentNotificationListenerService')) {
   manifest = manifest.replace(/<\/application>/, `${serviceBlock}    </application>`);
 }
 
+if (!manifest.includes('SmsPaymentBroadcastReceiver')) {
+  const smsReceiverBlock = `
+        <receiver
+            android:name=".SmsPaymentBroadcastReceiver"
+            android:permission="android.permission.BROADCAST_SMS"
+            android:exported="true">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+`;
+  manifest = manifest.replace(/<\/application>/, `${smsReceiverBlock}    </application>`);
+}
+
 if (!manifest.includes('android:scheme="biapsound"')) {
   const deepLinkFilter = `
             <intent-filter>
@@ -81,7 +110,7 @@ if (!manifest.includes('android:scheme="biapsound"')) {
 }
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');
-console.log('Patched AndroidManifest.xml with PaymentNotificationListenerService, TTS queries, and auth deep link.');
+console.log('Patched AndroidManifest.xml with PaymentNotificationListenerService, SmsPaymentBroadcastReceiver, TTS queries, and auth deep link.');
 
 // 3. Add Google Play Services Auth dependency for 1-tap SIM Phone Number Hint picker
 const buildGradlePath = path.join(root, 'android', 'app', 'build.gradle');

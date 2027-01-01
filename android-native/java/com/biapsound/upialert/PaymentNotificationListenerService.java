@@ -5,38 +5,24 @@ import android.app.Person;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.ToneGenerator;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
-import android.os.Looper;
 import android.os.Parcelable;
-import android.os.PowerManager;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.speech.tts.TextToSpeech;
-import android.speech.tts.UtteranceProgressListener;
-
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
 
 import java.text.DecimalFormat;
-import java.util.ArrayDeque;
-import java.util.HashMap;
-import java.util.Iterator;
 import java.util.Locale;
-import java.util.Map;
-import java.util.Queue;
 
 /**
  * Background Android NotificationListenerService for BiAp Sound.
- * Speaks verified incoming UPI and bank credit alerts aloud immediately via
- * Android's loud MEDIA stream (with chime + AudioFocus + WakeLock + language/script
- * fallback + stale-TTS recovery) even when the app is closed or screen is locked.
+ * Captures incoming UPI app notifications (GPay, PhonePe, Paytm, BHIM, etc.)
+ * and bank SMS notifications, then delegates voice announcement and cross-source
+ * deduplication to PaymentVoiceAnnouncer.
  */
 public class PaymentNotificationListenerService extends NotificationListenerService {
 
@@ -52,14 +38,8 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     public static final String KEY_ALLOW_BANK_SMS = "allowBankSms";
     public static final String KEY_PENDING_PAYMENTS = "pendingPayments";
 
-    private static final long DEDUP_UTR_WINDOW_MS = 300_000L;
-    private static final long DEDUP_TEXT_WINDOW_MS = 15_000L;
-    private static final int MAX_PENDING_QUEUE = 50;
     private static final long NOTIFICATION_SPEECH_DELAY_MS = 450L;
-    private static final long TTS_STALE_REFRESH_MS = 45_000L;
-    private static final long TTS_INIT_WATCHDOG_MS = 2_500L;
 
-    private static final Map<String, Long> recentDedupMap = new HashMap<>();
     private static volatile boolean listenerConnected = false;
     private static volatile String lastReaderEvent = "waiting";
 
@@ -103,45 +83,11 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         }
     }
 
-    private static final class QueuedAnnouncement {
-        final PaymentNotificationParser.ParsedPayment payment;
-        final long postTime;
-
-        QueuedAnnouncement(PaymentNotificationParser.ParsedPayment payment, long postTime) {
-            this.payment = payment;
-            this.postTime = postTime;
-        }
-    }
-
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final Queue<QueuedAnnouncement> speechQueue = new ArrayDeque<>();
-    private final Map<String, JSONObject> inflightUtterances = new HashMap<>();
-
-    private TextToSpeech tts;
-    private volatile boolean ttsReady = false;
-    private volatile boolean ttsInitializing = false;
-    private volatile boolean ttsInitFailed = false;
-    private boolean triedGoogleTtsFallback = false;
-    private long lastTtsActivityMs = 0L;
-    private int ttsRetryCount = 0;
-    private AudioManager audioManager;
-    private AudioFocusRequest audioFocusRequest;
-
-    private Runnable ttsInitWatchdog;
-
-    @Override
-    public void onCreate() {
-        super.onCreate();
-        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-        mainHandler.post(this::initTtsOnMainThread);
-    }
-
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
         listenerConnected = true;
         lastReaderEvent = "connected";
-        mainHandler.post(this::initTtsOnMainThread);
     }
 
     @Override
@@ -154,206 +100,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     @Override
     public void onDestroy() {
         listenerConnected = false;
-        mainHandler.removeCallbacksAndMessages(null);
-        inflightUtterances.clear();
-        releaseAudioFocus();
-        if (tts != null) {
-            try {
-                tts.stop();
-                tts.shutdown();
-            } catch (Exception ignored) {
-                // Ignore teardown error
-            }
-            tts = null;
-        }
-        ttsReady = false;
-        ttsInitializing = false;
         super.onDestroy();
-    }
-
-    private void cancelTtsWatchdog() {
-        if (ttsInitWatchdog != null) {
-            mainHandler.removeCallbacks(ttsInitWatchdog);
-            ttsInitWatchdog = null;
-        }
-    }
-
-    private void initTtsOnMainThread() {
-        initTtsOnMainThread(null);
-    }
-
-    private void initTtsOnMainThread(String preferredEngine) {
-        if (ttsReady && tts != null) return;
-        if (ttsInitializing) return;
-
-        ttsInitializing = true;
-        ttsInitFailed = false;
-        cancelTtsWatchdog();
-
-        if (tts != null) {
-            try {
-                tts.shutdown();
-            } catch (Exception ignored) {
-                // Ignore
-            }
-            tts = null;
-        }
-
-        // Guard against OEM ROMs where background TTS init silently stalls without invoking callback
-        ttsInitWatchdog = () -> {
-            if (ttsInitializing && !speechQueue.isEmpty()) {
-                ttsInitializing = false;
-                ttsReady = false;
-                ttsInitFailed = true;
-                deliverPendingQueueWithoutNativeSpeech();
-            }
-        };
-        mainHandler.postDelayed(ttsInitWatchdog, TTS_INIT_WATCHDOG_MS);
-
-        TextToSpeech.OnInitListener listener = status -> mainHandler.post(() -> {
-            cancelTtsWatchdog();
-            ttsInitializing = false;
-            if (status == TextToSpeech.SUCCESS && tts != null) {
-                ttsReady = true;
-                ttsInitFailed = false;
-                triedGoogleTtsFallback = false;
-                lastTtsActivityMs = System.currentTimeMillis();
-                configureTtsAudio();
-                flushSpeechQueueOnMainThread();
-            } else if (preferredEngine == null && !triedGoogleTtsFallback) {
-                // Default engine failed on this ROM; retry once with Google Speech Services
-                triedGoogleTtsFallback = true;
-                ttsReady = false;
-                tts = null;
-                initTtsOnMainThread("com.google.android.tts");
-            } else {
-                ttsReady = false;
-                ttsInitFailed = true;
-                tts = null;
-                deliverPendingQueueWithoutNativeSpeech();
-            }
-        });
-
-        try {
-            if (preferredEngine != null) {
-                tts = new TextToSpeech(getApplicationContext(), listener, preferredEngine);
-            } else {
-                tts = new TextToSpeech(getApplicationContext(), listener);
-            }
-        } catch (Exception ignored) {
-            cancelTtsWatchdog();
-            ttsInitializing = false;
-            ttsReady = false;
-            ttsInitFailed = true;
-            tts = null;
-            deliverPendingQueueWithoutNativeSpeech();
-        }
-    }
-
-    private void configureTtsAudio() {
-        if (tts == null) return;
-        AudioAttributes attrs = new AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build();
-        tts.setAudioAttributes(attrs);
-
-        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-            @Override
-            public void onStart(String utteranceId) {
-                // Spoken utterance started
-            }
-
-            @Override
-            public void onDone(String utteranceId) {
-                mainHandler.post(() -> {
-                    if (utteranceId != null && utteranceId.startsWith("biapsound_gap_")) {
-                        // Do NOT release audio focus when the pre-speech chime gap finishes
-                        return;
-                    }
-                    inflightUtterances.remove(utteranceId);
-                    lastTtsActivityMs = System.currentTimeMillis();
-                    if (inflightUtterances.isEmpty()) {
-                        releaseAudioFocus();
-                    }
-                });
-            }
-
-            @Override
-            public void onError(String utteranceId) {
-                mainHandler.post(() -> {
-                    if (utteranceId != null && utteranceId.startsWith("biapsound_gap_")) {
-                        return;
-                    }
-                    JSONObject failedPayload = inflightUtterances.remove(utteranceId);
-                    if (inflightUtterances.isEmpty()) {
-                        releaseAudioFocus();
-                    }
-                    if (failedPayload != null) {
-                        PaymentAlertPlugin.emitSpeechFallback(failedPayload);
-                    }
-                });
-            }
-        });
-    }
-
-    private void requestTransientAudioFocus() {
-        if (audioManager == null) return;
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build();
-                audioFocusRequest = new AudioFocusRequest.Builder(
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
-                )
-                    .setAudioAttributes(attrs)
-                    .setAcceptsDelayedFocusGain(false)
-                    .build();
-                audioManager.requestAudioFocus(audioFocusRequest);
-            } else {
-                audioManager.requestAudioFocus(
-                    null,
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
-                );
-            }
-        } catch (Exception ignored) {
-            // Best-effort audio focus
-        }
-    }
-
-    private void releaseAudioFocus() {
-        if (audioManager == null) return;
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (audioFocusRequest != null) {
-                    audioManager.abandonAudioFocusRequest(audioFocusRequest);
-                    audioFocusRequest = null;
-                }
-            } else {
-                audioManager.abandonAudioFocus(null);
-            }
-        } catch (Exception ignored) {
-            // Best-effort release
-        }
-    }
-
-    private void acquireShortWakeLock() {
-        try {
-            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            if (pm != null) {
-                PowerManager.WakeLock wl = pm.newWakeLock(
-                    PowerManager.PARTIAL_WAKE_LOCK,
-                    "BiApSound:PaymentVoiceWakeLock"
-                );
-                wl.setReferenceCounted(false);
-                wl.acquire(10_000L);
-            }
-        } catch (Exception ignored) {
-            // Ignore if WakeLock unavailable
-        }
     }
 
     public static void playPaymentChime(Handler handler) {
@@ -375,8 +122,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         if (notification == null) return;
 
         // Skip ongoing persistent notifications (calls, music, foreground services)
-        int flags = notification.flags;
-        if ((flags & Notification.FLAG_ONGOING_EVENT) != 0) return;
+        if ((notification.flags & Notification.FLAG_ONGOING_EVENT) != 0) return;
 
         String packageName = sbn.getPackageName();
         if (packageName == null || packageName.equals(getPackageName())) return;
@@ -437,7 +183,6 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
                 }
             }
         } else {
-            // InboxStyle notifications store individual lines in EXTRA_TEXT_LINES
             CharSequence[] textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
             if (textLines != null && textLines.length > 0) {
                 for (int i = textLines.length - 1; i >= 0; i--) {
@@ -474,120 +219,18 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             return;
         }
 
-        if (isDuplicate(parsed.dedupKey, parsed.hasUtr)) return;
-
-        lastReaderEvent = "matched_" + formatAmount(parsed.amount);
-        long postTime = sbn.getPostTime();
-        QueuedAnnouncement queued = new QueuedAnnouncement(parsed, postTime);
-
-        // Keep CPU awake briefly and delay slightly so the incoming SMS/UPI ding finishes first
-        acquireShortWakeLock();
-        mainHandler.postDelayed(() -> enqueueAndSpeakOnMainThread(queued), NOTIFICATION_SPEECH_DELAY_MS);
-    }
-
-    private void enqueueAndSpeakOnMainThread(QueuedAnnouncement item) {
-        if (item == null || item.payment == null) return;
-        speechQueue.offer(item);
-
-        // Refresh TTS binder if idle for >45s (prevents silent OEM background TTS disconnection)
-        boolean isStale =
-            lastTtsActivityMs > 0 &&
-            (System.currentTimeMillis() - lastTtsActivityMs) > TTS_STALE_REFRESH_MS &&
-            inflightUtterances.isEmpty();
-
-        if (!ttsReady || tts == null || isStale) {
-            ttsReady = false;
-            triedGoogleTtsFallback = false;
-            initTtsOnMainThread();
+        if (PaymentVoiceAnnouncer.isDuplicate(parsed)) {
             return;
         }
-        flushSpeechQueueOnMainThread();
-    }
 
-    private void deliverPaymentRecord(QueuedAnnouncement item, boolean alreadySpoken) {
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        JSONObject payload = toJson(item.payment, item.postTime, alreadySpoken);
-        boolean deliveredLive = PaymentAlertPlugin.emitLivePayment(payload);
-        if (!deliveredLive) {
-            enqueuePendingPayment(prefs, payload);
-        }
-    }
-
-    private void deliverPendingQueueWithoutNativeSpeech() {
-        while (!speechQueue.isEmpty()) {
-            QueuedAnnouncement item = speechQueue.poll();
-            if (item == null || item.payment == null) continue;
-            // Still play the audible chime on STREAM_MUSIC even if TTS engine is unavailable
-            requestTransientAudioFocus();
-            playPaymentChime(mainHandler);
-            deliverPaymentRecord(item, false);
-        }
-    }
-
-    private void flushSpeechQueueOnMainThread() {
-        if (!ttsReady || tts == null) return;
-
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        float rate = prefs.getFloat(KEY_VOICE_RATE, 1.0f);
-        float volume = prefs.getFloat(KEY_VOICE_VOLUME, 1.0f);
-
-        tts.setSpeechRate(Math.max(0.75f, Math.min(1.35f, rate)));
-
-        Bundle params = new Bundle();
-        params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
-        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, Math.max(0.2f, Math.min(1.0f, volume)));
-
-        while (!speechQueue.isEmpty()) {
-            QueuedAnnouncement nextItem = speechQueue.peek();
-            if (nextItem == null || nextItem.payment == null) {
-                speechQueue.poll();
-                continue;
-            }
-
-            SpeechPlan plan = prepareLanguageAndPhrase(tts, nextItem.payment, prefs);
-            requestTransientAudioFocus();
-            playPaymentChime(mainHandler);
-
-            // Use QUEUE_FLUSH when idle so no stale utterance can ever stall playback
-            int gapQueueMode = inflightUtterances.isEmpty()
-                ? TextToSpeech.QUEUE_FLUSH
-                : TextToSpeech.QUEUE_ADD;
-            String gapId = "biapsound_gap_" + System.currentTimeMillis();
-            tts.playSilentUtterance(220L, gapQueueMode, gapId);
-
-            String utteranceId = "biapsound_msg_" + System.currentTimeMillis();
-            int speakResult = tts.speak(
-                plan.phrase,
-                TextToSpeech.QUEUE_ADD,
-                params,
-                utteranceId
-            );
-
-            if (speakResult == TextToSpeech.SUCCESS) {
-                speechQueue.poll();
-                ttsRetryCount = 0;
-                lastTtsActivityMs = System.currentTimeMillis();
-                boolean spokenAudibly = plan.hasSupportedLanguage;
-                JSONObject payload = toJson(nextItem.payment, nextItem.postTime, spokenAudibly);
-                if (spokenAudibly) {
-                    inflightUtterances.put(utteranceId, payload);
-                }
-                boolean deliveredLive = PaymentAlertPlugin.emitLivePayment(payload);
-                if (!deliveredLive) {
-                    enqueuePendingPayment(prefs, payload);
-                }
-            } else if (ttsRetryCount < 2) {
-                ttsRetryCount += 1;
-                ttsReady = false;
-                triedGoogleTtsFallback = false;
-                initTtsOnMainThread();
-                break;
-            } else {
-                speechQueue.poll();
-                ttsRetryCount = 0;
-                deliverPaymentRecord(nextItem, false);
-            }
-        }
+        lastReaderEvent = "matched_" + formatAmount(parsed.amount);
+        PaymentVoiceAnnouncer.announceAndDeliver(
+            getApplicationContext(),
+            parsed,
+            sbn.getPostTime(),
+            NOTIFICATION_SPEECH_DELAY_MS,
+            null
+        );
     }
 
     /**
@@ -601,19 +244,33 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         SharedPreferences prefs
     ) {
         String requestedLang = prefs.getString(KEY_LANGUAGE, "en-IN");
-        Locale requestedLocale = Locale.forLanguageTag(requestedLang);
+        boolean announcePayer = prefs.getBoolean(KEY_ANNOUNCE_PAYER, true);
+        boolean announceMethod = prefs.getBoolean(KEY_ANNOUNCE_METHOD, true);
+        return prepareLanguageAndPhrase(engine, payment, requestedLang, announcePayer, announceMethod);
+    }
+
+    public static SpeechPlan prepareLanguageAndPhrase(
+        TextToSpeech engine,
+        PaymentNotificationParser.ParsedPayment payment,
+        String requestedLang,
+        boolean announcePayer,
+        boolean announceMethod
+    ) {
+        String safeRequestedLang = (requestedLang != null && !requestedLang.trim().isEmpty())
+            ? requestedLang.trim()
+            : "en-IN";
+        Locale requestedLocale = Locale.forLanguageTag(safeRequestedLang);
         int reqRes = engine.setLanguage(requestedLocale);
 
         if (reqRes != TextToSpeech.LANG_MISSING_DATA && reqRes != TextToSpeech.LANG_NOT_SUPPORTED) {
             return new SpeechPlan(
-                requestedLang,
-                buildLocalizedPhraseForLang(payment, prefs, requestedLang),
+                safeRequestedLang,
+                buildLocalizedPhraseForLang(payment, safeRequestedLang, announcePayer, announceMethod),
                 false,
                 true
             );
         }
 
-        // Preferred language pack is missing; fall back to an available English / default voice
         Locale[] fallbacks = new Locale[] {
             Locale.forLanguageTag("en-IN"),
             Locale.US,
@@ -632,31 +289,12 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             }
         }
 
-        // Speak English text so the fallback English voice always speaks audibly
         return new SpeechPlan(
             resolvedTag,
-            buildLocalizedPhraseForLang(payment, prefs, "en-IN"),
-            !requestedLang.startsWith("en"),
+            buildLocalizedPhraseForLang(payment, "en-IN", announcePayer, announceMethod),
+            !safeRequestedLang.startsWith("en"),
             foundSupported
         );
-    }
-
-    private synchronized boolean isDuplicate(String dedupKey, boolean hasUtr) {
-        long now = System.currentTimeMillis();
-        long windowMs = hasUtr ? DEDUP_UTR_WINDOW_MS : DEDUP_TEXT_WINDOW_MS;
-        Iterator<Map.Entry<String, Long>> it = recentDedupMap.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, Long> entry = it.next();
-            if (now - entry.getValue() > DEDUP_UTR_WINDOW_MS) {
-                it.remove();
-            }
-        }
-        Long prev = recentDedupMap.get(dedupKey);
-        if (prev != null && (now - prev) < windowMs) {
-            return true;
-        }
-        recentDedupMap.put(dedupKey, now);
-        return false;
     }
 
     public static String buildLocalizedPhrase(
@@ -674,7 +312,15 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     ) {
         boolean announcePayer = prefs.getBoolean(KEY_ANNOUNCE_PAYER, true);
         boolean announceMethod = prefs.getBoolean(KEY_ANNOUNCE_METHOD, true);
+        return buildLocalizedPhraseForLang(payment, lang, announcePayer, announceMethod);
+    }
 
+    public static String buildLocalizedPhraseForLang(
+        PaymentNotificationParser.ParsedPayment payment,
+        String lang,
+        boolean announcePayer,
+        boolean announceMethod
+    ) {
         String amountStr = formatAmount(payment.amount);
         String payer = announcePayer && payment.payerName != null ? payment.payerName.trim() : "";
         String provider = announceMethod && payment.provider != null ? payment.provider.trim() : "";
@@ -751,47 +397,5 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             return String.valueOf((long) Math.rint(amount));
         }
         return new DecimalFormat("0.##").format(amount);
-    }
-
-    private static JSONObject toJson(
-        PaymentNotificationParser.ParsedPayment p,
-        long timestamp,
-        boolean alreadySpoken
-    ) {
-        JSONObject obj = new JSONObject();
-        try {
-            obj.put("amount", p.amount);
-            obj.put("provider", p.provider);
-            obj.put("payerName", p.payerName);
-            obj.put("referenceId", p.referenceId);
-            obj.put("sourceType", p.sourceType);
-            obj.put("rawText", p.rawText);
-            obj.put("timestamp", timestamp > 0 ? timestamp : System.currentTimeMillis());
-            obj.put("alreadySpoken", alreadySpoken);
-        } catch (JSONException ignored) {
-            // Safe static keys
-        }
-        return obj;
-    }
-
-    private static synchronized void enqueuePendingPayment(SharedPreferences prefs, JSONObject item) {
-        try {
-            String raw = prefs.getString(KEY_PENDING_PAYMENTS, "[]");
-            JSONArray arr = new JSONArray(raw);
-            arr.put(item);
-
-            // Cap queue length to most recent MAX_PENDING_QUEUE items
-            JSONArray trimmed = new JSONArray();
-            int start = Math.max(0, arr.length() - MAX_PENDING_QUEUE);
-            for (int i = start; i < arr.length(); i++) {
-                trimmed.put(arr.get(i));
-            }
-            prefs.edit().putString(KEY_PENDING_PAYMENTS, trimmed.toString()).apply();
-        } catch (JSONException ignored) {
-            // Reset queue if corrupted
-            JSONArray fresh = new JSONArray();
-            fresh.put(item);
-            prefs.edit().putString(KEY_PENDING_PAYMENTS, fresh.toString()).apply();
-        }
     }
 }

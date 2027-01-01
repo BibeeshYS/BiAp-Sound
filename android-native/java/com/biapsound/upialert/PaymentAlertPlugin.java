@@ -1,10 +1,12 @@
 package com.biapsound.upialert;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.net.Uri;
@@ -17,13 +19,17 @@ import android.speech.tts.UtteranceProgressListener;
 import android.text.TextUtils;
 
 import androidx.activity.result.IntentSenderRequest;
+import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 import com.google.android.gms.auth.api.identity.GetPhoneNumberHintIntentRequest;
 import com.google.android.gms.auth.api.identity.Identity;
 
@@ -35,11 +41,20 @@ import java.lang.ref.WeakReference;
 
 /**
  * Capacitor bridge plugin exposing:
- * 1. Android NotificationListenerService status, permission settings, and events.
+ * 1. Direct real-time Bank SMS receiver permission (RECEIVE_SMS) + NotificationListenerService.
  * 2. Chrome Custom Tab Google Sign-In + biapsound://auth-callback deep-link handoff.
  * 3. Google Play Services SIM Phone Number Hint picker (zero runtime permissions).
+ * 4. Native Android TextToSpeech playback for all in-app buttons and background alerts.
  */
-@CapacitorPlugin(name = "PaymentAlert")
+@CapacitorPlugin(
+    name = "PaymentAlert",
+    permissions = {
+        @Permission(
+            alias = "sms",
+            strings = { Manifest.permission.RECEIVE_SMS }
+        )
+    }
+)
 public class PaymentAlertPlugin extends Plugin {
 
     private static WeakReference<PaymentAlertPlugin> activeInstance = new WeakReference<>(null);
@@ -269,6 +284,7 @@ public class PaymentAlertPlugin extends Plugin {
         }
 
         boolean hasPermission = isNotificationListenerEnabled(ctx);
+        boolean hasSmsPermission = isSmsReceivePermissionGranted(ctx);
         if (hasPermission) {
             PaymentNotificationListenerService.requestRebindIfNeeded(ctx);
         }
@@ -276,13 +292,44 @@ public class PaymentAlertPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("isNativeAndroid", true);
         ret.put("hasPermission", hasPermission);
+        ret.put("hasSmsPermission", hasSmsPermission);
         ret.put("serviceConnected", PaymentNotificationListenerService.isListenerConnected());
         ret.put("lastReaderEvent", PaymentNotificationListenerService.getLastReaderEvent());
+        ret.put("lastSmsEvent", SmsPaymentBroadcastReceiver.getLastSmsEvent());
         ret.put("enabled", prefs.getBoolean(PaymentNotificationListenerService.KEY_ENABLED, true));
         ret.put("allowUpiApps", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_UPI_APPS, true));
         ret.put("allowBankSms", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true));
         ret.put("pendingCount", pendingCount);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestSmsPermission(PluginCall call) {
+        if (getPermissionState("sms") == PermissionState.GRANTED || isSmsReceivePermissionGranted(getContext())) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            call.resolve(ret);
+            return;
+        }
+        requestPermissionForAlias("sms", call, "smsPermissionCallback");
+    }
+
+    @PermissionCallback
+    private void smsPermissionCallback(PluginCall call) {
+        boolean granted =
+            getPermissionState("sms") == PermissionState.GRANTED ||
+            isSmsReceivePermissionGranted(getContext());
+        JSObject ret = new JSObject();
+        ret.put("granted", granted);
+        call.resolve(ret);
+    }
+
+    private boolean isSmsReceivePermissionGranted(Context context) {
+        if (context == null) return false;
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECEIVE_SMS
+        ) == PackageManager.PERMISSION_GRANTED;
     }
 
     @PluginMethod
@@ -554,14 +601,7 @@ public class PaymentAlertPlugin extends Plugin {
         );
         boolean playChime = Boolean.TRUE.equals(call.getBoolean("playChime", true));
 
-        // Sync latest prefs so prepareLanguageAndPhrase uses the exact requested settings
-        prefs.edit()
-            .putString(PaymentNotificationListenerService.KEY_LANGUAGE, language != null ? language : "en-IN")
-            .putFloat(PaymentNotificationListenerService.KEY_VOICE_RATE, rateObj != null ? rateObj : 1.0f)
-            .putFloat(PaymentNotificationListenerService.KEY_VOICE_VOLUME, volObj != null ? volObj : 1.0f)
-            .putBoolean(PaymentNotificationListenerService.KEY_ANNOUNCE_PAYER, announcePayer)
-            .putBoolean(PaymentNotificationListenerService.KEY_ANNOUNCE_METHOD, announceMethod)
-            .apply();
+        final String safeLang = language != null ? language : "en-IN";
 
         PaymentNotificationParser.ParsedPayment payment = new PaymentNotificationParser.ParsedPayment(
             amount,
@@ -589,8 +629,10 @@ public class PaymentAlertPlugin extends Plugin {
 
         mainHandler.post(() -> runInAppNativeSpeech(
             appCtx,
-            prefs,
             payment,
+            safeLang,
+            announcePayer,
+            announceMethod,
             rate,
             volume,
             playChime,
@@ -602,8 +644,10 @@ public class PaymentAlertPlugin extends Plugin {
 
     private void runInAppNativeSpeech(
         Context appCtx,
-        SharedPreferences prefs,
         PaymentNotificationParser.ParsedPayment payment,
+        String language,
+        boolean announcePayer,
+        boolean announceMethod,
         float rate,
         float volume,
         boolean playChime,
@@ -623,8 +667,10 @@ public class PaymentAlertPlugin extends Plugin {
                 }
                 runInAppNativeSpeech(
                     appCtx,
-                    prefs,
                     payment,
+                    language,
+                    announcePayer,
+                    announceMethod,
                     rate,
                     volume,
                     playChime,
@@ -651,7 +697,13 @@ public class PaymentAlertPlugin extends Plugin {
             );
 
             PaymentNotificationListenerService.SpeechPlan plan =
-                PaymentNotificationListenerService.prepareLanguageAndPhrase(testTts, payment, prefs);
+                PaymentNotificationListenerService.prepareLanguageAndPhrase(
+                    testTts,
+                    payment,
+                    language,
+                    announcePayer,
+                    announceMethod
+                );
 
             testTts.setSpeechRate(Math.max(0.75f, Math.min(1.35f, rate)));
             Bundle params = new Bundle();

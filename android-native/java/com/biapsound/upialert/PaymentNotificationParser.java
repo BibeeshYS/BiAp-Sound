@@ -164,7 +164,7 @@ public final class PaymentNotificationParser {
 
     // Official Indian TRAI DLT transactional header format: e.g. VM-HDFCBK, AD-SBIUPI, AX-SIB-S, JD-ICICIB-S
     private static final Pattern DLT_SENDER_PATTERN =
-        Pattern.compile("^[A-Z]{2}[-\\s]?[A-Z0-9]{3,11}(?:-[STPG])?$");
+        Pattern.compile("^[A-Z]{2}-[A-Z0-9]{3,11}(?:-[STPG])?$");
 
     // Official 5-6 digit bank shortcodes in India (e.g. 567676, 56161, 57575)
     private static final Pattern SHORTCODE_PATTERN =
@@ -199,7 +199,7 @@ public final class PaymentNotificationParser {
 
     // Hard outgoing / failed / request indicators that are never incoming credits
     private static final Pattern HARD_DEBIT_PATTERN = Pattern.compile(
-        "\\b(debited|deducted|spent|withdrawn|you\\s+paid|you\\s+sent|debit\\s+alert|collect\\s+request|has\\s+requested|requesting\\s+money|autopay\\s+mandate|declined|failed|reversed)\\b",
+        "\\b(debited|deducted|spent|withdrawn|you\\s+paid|you\\s+sent|debit\\s+alert|collect\\s+request|has\\s+requested|requesting\\s+money|autopay\\s+mandate|payment\\s+declined|transaction\\s+declined|was\\s+declined|payment\\s+failed|transaction\\s+failed|has\\s+failed|has\\s+been\\s+reversed|is\\s+reversed|was\\s+reversed)\\b",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -210,23 +210,31 @@ public final class PaymentNotificationParser {
     );
 
     private static final Pattern CREDIT_PATTERN = Pattern.compile(
-        "\\b(credited|received|deposited|paid\\s+you|paid\\s+to\\s+you|sent\\s+you|sent\\s+to\\s+you|has\\s+paid|has\\s+sent\\s+(?:you\\s+)?(?:rs\\.?|inr|₹)|money\\s+received|payment\\s+received|received\\s+from|credited\\s+by|credited\\s+with|credited\\s+to|cr\\.?\\s+(?:by|to|of|rs\\.?|inr|₹|\\d)|amt\\s+credited|upi\\s+credit|credit\\s+alert|transferred\\s+to\\s+your)\\b",
+        "\\b(credited|received|deposited|paid\\s+you|paid\\s+to\\s+you|sent\\s+you|sent\\s+to\\s+you|has\\s+paid|has\\s+sent\\s+(?:you\\s+)?(?:rs\\.?|inr|₹)|money\\s+received|payment\\s+received|received\\s+from|credited\\s+by|credited\\s+with|credited\\s+to|credit\\s+(?:by|of|for|to|rs\\.?|inr|₹)|has\\s+a\\s+credit|cr\\.?\\s+(?:by|to|of|rs\\.?|inr|₹|\\d)|amt\\s+credited|upi\\s+credit|credit\\s+alert|transferred\\s+to\\s+your|money\\s+transfer\\s*[:\\-]\\s*(?:rs\\.?|inr|₹))\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    // Strip trailing available/total/closing balance so "credited by 1.00. Bal:Rs 500" extracts 1.00, not 500
+    private static final Pattern BALANCE_TAIL_PATTERN = Pattern.compile(
+        "(?:\\b(?:avl\\.?|avail\\.?|available|total|clear|closing|curr(?:ent)?)\\s*bal(?:ance)?|\\bavlbal|\\bbal(?:ance)?\\s*(?:is|:|-|rs\\.?|inr|₹)).*$",
         Pattern.CASE_INSENSITIVE
     );
 
     private static final Pattern[] AMOUNT_PATTERNS = new Pattern[] {
-        // Explicit currency prefix: Rs. 250.00, INR 1.00, ₹10
-        Pattern.compile("(?:rs\\.?|inr|₹)\\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?|[0-9]+(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
-        // SBI & Indian bank format without currency symbol: "credited by 1.00", "credited with 500", "received 250"
-        Pattern.compile("(?:received|credited|deposited|paid\\s+you|sent\\s+you|cr\\.?)\\s+(?:(?:by|with|of|for)\\s+)?(?:rs\\.?|inr|₹)?\\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?|[0-9]+(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
-        // Currency suffix: 250 Rs, 100.00 INR, 50 rupees
-        Pattern.compile("([0-9]{1,3}(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?|[0-9]+(?:\\.[0-9]{1,2})?)\\s*(?:rs\\.?|inr|rupees?)", Pattern.CASE_INSENSITIVE)
+        // Explicit currency prefix: Rs. 250.00, INR 1250.50, ₹1,00,000
+        Pattern.compile("(?:rs\\.?|inr|₹)\\s*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        // SBI & Indian bank format without currency symbol: "credited by 1.00", "credited with 1250.50", "received 250"
+        Pattern.compile("(?:received|credited|deposited|paid\\s+you|sent\\s+you|cr\\.?)\\s+(?:(?:by|with|of|for)\\s+)?(?:rs\\.?|inr|₹)?\\s*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        // Currency suffix: 250 Rs, 1250.50 INR, 50 rupees
+        Pattern.compile("([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)\\s*(?:rs\\.?|inr|rupees?)", Pattern.CASE_INSENSITIVE)
     };
 
     private static final Pattern UTR_PATTERN = Pattern.compile(
-        "(?:utr|upi\\s*ref(?:\\.?\\s*no\\.?)?|ref(?:\\.?\\s*no\\.?)?|refno|rrn|txn\\s*id)[:\\s#-]*([A-Za-z0-9]{8,24})",
+        "(?:utr|upi\\s*ref(?:\\.?\\s*no\\.?)?|ref(?:\\.?\\s*no\\.?)?|refno|rrn|txn\\s*id)[:\\s#-]*([A-Za-z0-9]{8,24})|\\bupi[/\\-](\\d{10,20})\\b",
         Pattern.CASE_INSENSITIVE
     );
+
+    private static final Pattern HAS_DIGIT_PATTERN = Pattern.compile("\\d");
 
     private static final Pattern PAYER_PAID_YOU_PATTERN = Pattern.compile(
         "^([A-Za-z][A-Za-z0-9 .]{1,36}?)\\s+(?:paid\\s+you|sent\\s+you|has\\s+paid)",
@@ -234,7 +242,12 @@ public final class PaymentNotificationParser {
     );
 
     private static final Pattern PAYER_FROM_PATTERN = Pattern.compile(
-        "(?:from|by)\\s+(?:vpa\\s+)?([A-Za-z][A-Za-z0-9 .@_-]{1,36}?)(?:\\s+(?:on|via|ref|utr|upi|to\\s+a/c|linked)|[.,;]|$)",
+        "\\bfrom\\s+(?:vpa\\s+)?([A-Za-z][A-Za-z0-9 .@_-]{1,36}?)(?:\\s+(?:on|via|ref|refno|utr|upi|to\\s+a/c|to|in|at|for|using|with|linked)|[.,;]|$)",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern PAYER_BY_PATTERN = Pattern.compile(
+        "\\bby\\s+(?:vpa\\s+)?([A-Za-z][A-Za-z0-9 .@_-]{1,36}?)(?:\\s+(?:from|on|via|ref|refno|utr|upi|to\\s+a/c|to|in|at|for|using|with|linked)|[.,;]|$)",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -326,7 +339,9 @@ public final class PaymentNotificationParser {
         if (hasUtr) {
             dedupKey = "utr:" + referenceId.toUpperCase(Locale.ROOT);
         } else {
-            String normalizedBody = combined
+            // Use body text when present so direct SMS broadcast (AX-HDFCBK-S) and Verified SMS notification (HDFC Bank) share the exact same key
+            String dedupBasis = !safeBody.isEmpty() ? safeBody : combined;
+            String normalizedBody = dedupBasis
                 .toLowerCase(Locale.ROOT)
                 .replaceAll("\\s+", " ");
             int endIdx = Math.min(normalizedBody.length(), 80);
@@ -353,6 +368,7 @@ public final class PaymentNotificationParser {
     }
 
     private static boolean isSmsAppPackage(String packageName, String lowerPkg) {
+        if ("sms_broadcast".equals(lowerPkg)) return true;
         if (SMS_APP_PACKAGES.contains(packageName)) return true;
         return lowerPkg.endsWith(".mms")
             || lowerPkg.endsWith(".messaging")
@@ -406,6 +422,13 @@ public final class PaymentNotificationParser {
     }
 
     private static double extractAmount(String text) {
+        String primary = BALANCE_TAIL_PATTERN.matcher(text).replaceAll("").trim();
+        double val = extractAmountFromSlice(primary);
+        if (val > 0) return val;
+        return extractAmountFromSlice(text);
+    }
+
+    private static double extractAmountFromSlice(String text) {
         for (Pattern pattern : AMOUNT_PATTERNS) {
             Matcher matcher = pattern.matcher(text);
             if (matcher.find()) {
@@ -427,10 +450,13 @@ public final class PaymentNotificationParser {
 
     private static String extractReferenceId(String text) {
         Matcher matcher = UTR_PATTERN.matcher(text);
-        if (matcher.find()) {
-            String ref = matcher.group(1);
+        while (matcher.find()) {
+            String ref = matcher.group(1) != null ? matcher.group(1) : matcher.group(2);
             if (ref != null) {
-                return ref.trim();
+                String trimmed = ref.trim();
+                if (HAS_DIGIT_PATTERN.matcher(trimmed).find()) {
+                    return trimmed;
+                }
             }
         }
         return "";
@@ -450,8 +476,14 @@ public final class PaymentNotificationParser {
         }
 
         Matcher fromMatcher = PAYER_FROM_PATTERN.matcher(body);
-        if (fromMatcher.find()) {
+        while (fromMatcher.find()) {
             String candidate = cleanPayer(fromMatcher.group(1));
+            if (!candidate.isEmpty()) return candidate;
+        }
+
+        Matcher byMatcher = PAYER_BY_PATTERN.matcher(body);
+        while (byMatcher.find()) {
+            String candidate = cleanPayer(byMatcher.group(1));
             if (!candidate.isEmpty()) return candidate;
         }
 
@@ -463,10 +495,30 @@ public final class PaymentNotificationParser {
         String cleaned = raw.trim().replaceAll("\\s+", " ");
         String lower = cleaned.toLowerCase(Locale.ROOT);
         if (
+            lower.length() < 2 ||
+            lower.equals("rs") ||
+            lower.equals("rs.") ||
+            lower.equals("inr") ||
+            lower.equals("rupee") ||
+            lower.equals("rupees") ||
             lower.equals("upi") ||
+            lower.equals("imps") ||
+            lower.equals("neft") ||
+            lower.equals("rtgs") ||
+            lower.equals("transfer") ||
+            lower.equals("cash") ||
+            lower.equals("cheque") ||
             lower.equals("bank") ||
+            lower.equals("vpa") ||
+            lower.equals("ref") ||
+            lower.equals("refno") ||
+            lower.equals("utr") ||
+            lower.equals("your") ||
             lower.equals("account") ||
             lower.equals("your account") ||
+            lower.startsWith("rs ") ||
+            lower.startsWith("rs.") ||
+            lower.startsWith("inr ") ||
             lower.startsWith("a/c") ||
             lower.startsWith("acct")
         ) {

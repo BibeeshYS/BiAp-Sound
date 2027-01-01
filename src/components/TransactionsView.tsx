@@ -52,6 +52,7 @@ export function TransactionsView({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [drawerMessage, setDrawerMessage] = useState<string | null>(null);
+  const [drawerError, setDrawerError] = useState<string | null>(null);
 
   const selectedPayment = useMemo(
     () => payments.find((p) => p.id === selectedId) || null,
@@ -110,15 +111,19 @@ export function TransactionsView({
     setConfirmRefund(false);
     setConfirmDelete(false);
     setDrawerMessage(null);
+    setDrawerError(null);
   };
 
   const handleSaveNote = async () => {
     if (!selectedPayment) return;
     setSavingNote(true);
     setDrawerMessage(null);
+    setDrawerError(null);
     try {
       await onUpdateNote(selectedPayment.id, editingNote);
       setDrawerMessage('Note updated.');
+    } catch (err) {
+      setDrawerError(err instanceof Error ? err.message : 'Unable to update note.');
     } finally {
       setSavingNote(false);
     }
@@ -128,10 +133,13 @@ export function TransactionsView({
     if (!selectedPayment) return;
     setRefunding(true);
     setDrawerMessage(null);
+    setDrawerError(null);
     try {
       await onRefundPayment(selectedPayment.id);
       setConfirmRefund(false);
       setDrawerMessage('Marked as refunded.');
+    } catch (err) {
+      setDrawerError(err instanceof Error ? err.message : 'Unable to mark payment as refunded.');
     } finally {
       setRefunding(false);
     }
@@ -140,10 +148,13 @@ export function TransactionsView({
   const handleConfirmDelete = async () => {
     if (!selectedPayment) return;
     setDeleting(true);
+    setDrawerError(null);
     try {
       const idToRemove = selectedPayment.id;
-      setSelectedId(null);
       await onDeletePayment(idToRemove);
+      setSelectedId(null);
+    } catch (err) {
+      setDrawerError(err instanceof Error ? err.message : 'Unable to delete entry.');
     } finally {
       setDeleting(false);
     }
@@ -532,6 +543,12 @@ export function TransactionsView({
                 <p className="text-xs text-emerald-700 flex items-center gap-1.5" role="status">
                   <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                   <span>{drawerMessage}</span>
+                </p>
+              )}
+
+              {drawerError && (
+                <p className="text-xs text-red-700 leading-relaxed" role="alert">
+                  {drawerError}
                 </p>
               )}
             </div>

@@ -41,6 +41,7 @@ import {
   isNativeAndroidApp,
   openNativeGoogleAuth,
   openNotificationAccessSettings,
+  requestNativeSmsPermission,
   syncNativeAlertConfig,
   testNativeBackgroundVoice,
   type NativeAlertStatus,
@@ -49,6 +50,7 @@ import {
   type NativeVoiceTestResult,
 } from './lib/nativePaymentAlert';
 import {
+  VALIDATION,
   formatMoney,
   type CreatePaymentInput,
   type MerchantProfile,
@@ -341,7 +343,7 @@ function ConsoleApp() {
 
       const cleanRef = (detected.referenceId || `AUTO${detected.timestamp || Date.now()}`)
         .replace(/[^a-zA-Z0-9_-]/g, '')
-        .slice(0, 48);
+        .slice(0, VALIDATION.REFERENCE_ID_MAX);
 
       // Avoid recording duplicate UTRs already in history
       if (
@@ -655,6 +657,11 @@ function ConsoleApp() {
     await openNotificationAccessSettings();
   }, []);
 
+  const handleRequestSmsPermission = useCallback(async () => {
+    await requestNativeSmsPermission();
+    await refreshNativeStatus();
+  }, [refreshNativeStatus]);
+
   const handleToggleNativeSource = useCallback(
     async (key: 'allowUpiApps' | 'allowBankSms', value: boolean) => {
       setNativeStatus((prev) => ({ ...prev, [key]: value }));
@@ -708,6 +715,7 @@ function ConsoleApp() {
           userEmail={user.email}
           nativeStatus={nativeStatus}
           onOpenNotificationAccess={handleOpenNotificationAccess}
+          onRequestSmsPermission={handleRequestSmsPermission}
           onCompleteRegistration={handleCompleteRegistration}
           onSignOut={handleSignOut}
         />
@@ -852,6 +860,7 @@ function ConsoleApp() {
               nativeStatus={nativeStatus}
               onClearSharedSms={handleClearSharedSms}
               onOpenNotificationAccess={handleOpenNotificationAccess}
+              onRequestSmsPermission={handleRequestSmsPermission}
               onToggleNativeSource={handleToggleNativeSource}
               onTestNativeVoice={handleTestNativeVoice}
               onToggleSpeaker={handleToggleSpeaker}
