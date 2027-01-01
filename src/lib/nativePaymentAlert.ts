@@ -3,6 +3,8 @@ import type { VoiceLanguageCode } from '../types';
 export interface NativeAlertStatus {
   isNativeAndroid: boolean;
   hasPermission: boolean;
+  serviceConnected?: boolean;
+  lastReaderEvent?: string;
   enabled: boolean;
   allowUpiApps: boolean;
   allowBankSms: boolean;

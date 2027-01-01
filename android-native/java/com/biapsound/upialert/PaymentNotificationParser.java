@@ -11,10 +11,11 @@ import java.util.regex.Pattern;
  * Strictly filters incoming Android notifications so only genuine incoming
  * UPI / bank payment credits trigger voice alerts.
  *
- * - Accepts known Indian UPI & banking app packages.
- * - For SMS apps, strictly requires official DLT/bank sender headers and
- *   rejects personal 10-digit mobile numbers or contact names.
- * - Blocks OTPs, debits, outgoing payments, and payment collect requests.
+ * - Accepts known Indian UPI & banking app packages (plus banking/UPI package keywords).
+ * - For SMS apps, strictly requires official Indian DLT/bank sender headers or
+ *   official 5-6 digit bank shortcodes (with banking context), and blocks personal
+ *   7+ digit phone numbers or contact chats.
+ * - Blocks OTPs, outgoing debits, and payment collect requests.
  */
 public final class PaymentNotificationParser {
 
@@ -26,6 +27,7 @@ public final class PaymentNotificationParser {
         public final String sourceType; // "upi_app" or "bank_sms"
         public final String rawText;
         public final String dedupKey;
+        public final boolean hasUtr;
 
         public ParsedPayment(
             double amount,
@@ -36,6 +38,19 @@ public final class PaymentNotificationParser {
             String rawText,
             String dedupKey
         ) {
+            this(amount, provider, payerName, referenceId, sourceType, rawText, dedupKey, referenceId != null && !referenceId.isEmpty());
+        }
+
+        public ParsedPayment(
+            double amount,
+            String provider,
+            String payerName,
+            String referenceId,
+            String sourceType,
+            String rawText,
+            String dedupKey,
+            boolean hasUtr
+        ) {
             this.amount = amount;
             this.provider = provider;
             this.payerName = payerName;
@@ -43,6 +58,17 @@ public final class PaymentNotificationParser {
             this.sourceType = sourceType;
             this.rawText = rawText;
             this.dedupKey = dedupKey;
+            this.hasUtr = hasUtr;
+        }
+    }
+
+    public static final class ParseOutcome {
+        public final ParsedPayment payment;
+        public final String reason;
+
+        public ParseOutcome(ParsedPayment payment, String reason) {
+            this.payment = payment;
+            this.reason = reason;
         }
     }
 
@@ -69,6 +95,9 @@ public final class PaymentNotificationParser {
         "indwin.c3.shareapp",                         // Slice
         "money.jupiter",                              // Jupiter
         "com.epifi.paisa",                            // Fi Money
+        "com.enstage.wibmo.hdfc",                     // HDFC PayZapp
+        "com.upi.axispay",                            // Axis Pay
+        "com.sbi.upi",                                // BHIM SBI Pay
         "com.sbi.lotusintouch",                       // YONO SBI
         "com.sbi.SBIFreedomPlus",                     // YONO Lite SBI
         "com.snapwork.hdfc",                          // HDFC Bank
@@ -86,8 +115,18 @@ public final class PaymentNotificationParser {
         "com.fss.indus",                              // IndusMobile
         "com.idfcfirstbank.optimus",                  // IDFC FIRST Bank
         "in.irisbyyes.app",                           // YES BANK IRIS
-        "com.boi.ua.android"                          // BOI Mobile
+        "com.boi.ua.android",                         // BOI Mobile
+        "com.tatadigital.tcp",                        // Tata Neu UPI
+        "com.flipkart.android"                        // Flipkart UPI
     ));
+
+    private static final String[] UPI_BANK_PACKAGE_HINTS = new String[] {
+        "paisa", "phonepe", "paytm", "bharatpe", "npci", "upi",
+        "bank", "bnk", "hdfc", "icici", "sbi", "axis", "kotak",
+        "canara", "baroda", "fedmobile", "federal", "sibmobile",
+        "indus", "idfc", "payzapp", "imobile", "yono", "bhim",
+        "mobikwik", "freecharge", "cred", "jupiter", "epifi"
+    };
 
     // Standard Android SMS apps (strictly filtered by bank sender ID below)
     private static final Set<String> SMS_APP_PACKAGES = new HashSet<>(Arrays.asList(
@@ -99,18 +138,37 @@ public final class PaymentNotificationParser {
         "com.coloros.mms",
         "com.oplus.mms",
         "com.miui.mms",
+        "com.xiaomi.mms",
         "com.vivo.mms",
         "com.hihonor.mms",
         "com.huawei.mms",
         "com.realme.mms",
         "com.motorola.messaging",
+        "com.sec.android.app.mms",
+        "com.sonyericsson.conversations",
+        "com.transsion.mms",
         "com.microsoft.android.smsorganizer",
         "com.truecaller"
     ));
 
-    // Official Indian TRAI DLT transactional header format: e.g. VM-HDFCBK, AD-SBIUPI, JD-ICICIB-S
+    private static final Set<String> EXCLUDED_CHAT_PACKAGES = new HashSet<>(Arrays.asList(
+        "com.whatsapp",
+        "com.whatsapp.w4b",
+        "org.telegram.messenger",
+        "com.instagram.android",
+        "com.facebook.orca",
+        "com.snapchat.android",
+        "com.discord",
+        "com.google.android.gm"
+    ));
+
+    // Official Indian TRAI DLT transactional header format: e.g. VM-HDFCBK, AD-SBIUPI, AX-SIB-S, JD-ICICIB-S
     private static final Pattern DLT_SENDER_PATTERN =
-        Pattern.compile("^[A-Z]{2}[-\\s]?[A-Z0-9]{4,9}(?:-[STPG])?$");
+        Pattern.compile("^[A-Z]{2}[-\\s]?[A-Z0-9]{3,11}(?:-[STPG])?$");
+
+    // Official 5-6 digit bank shortcodes in India (e.g. 567676, 56161, 57575)
+    private static final Pattern SHORTCODE_PATTERN =
+        Pattern.compile("^\\d{5,6}$");
 
     // Reject personal phone numbers (7+ digits)
     private static final Pattern PHONE_NUMBER_PATTERN =
@@ -125,32 +183,48 @@ public final class PaymentNotificationParser {
         "IOBCHN", "CENTBK", "MAHABK", "BOIIND", "UCOBNK", "SYNBNK",
         "INDBNK", "KARB", "CUBANK", "SIBSMS", "SOUTH INDIAN", "BANDHN",
         "AUBANK", "IDBIBK", "IDBI", "ESAF", "KGB", "GRAMIN", "EQUITAS",
-        "UJJIVAN", "GPAY", "PHONPE", "PHONEPE", "BHARPE", "UPI", "BANK", "BNK"
+        "UJJIVAN", "CSB", "TMB", "DBS", "HSBC", "SCBANK", "FINO", "IPPB",
+        "GPAY", "PHONPE", "PHONEPE", "BHARPE", "UPI", "BANK", "BNK"
     };
+
+    private static final Pattern BANK_BODY_CONTEXT_PATTERN = Pattern.compile(
+        "\\b(a/c|acct|account|upi|utr|ref(?:\\.?\\s*no\\.?)?|vpa|imps|neft|rtgs|bank)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
 
     private static final Pattern OTP_PATTERN = Pattern.compile(
         "\\b(otp|one[\\s-]?time\\s+password|verification\\s+code|do\\s+not\\s+share|pin\\s+is|cvv|passcode)\\b",
         Pattern.CASE_INSENSITIVE
     );
 
-    private static final Pattern DEBIT_PATTERN = Pattern.compile(
-        "\\b(debited|deducted|spent|withdrawn|paid\\s+to|sent\\s+to|transferred\\s+to|you\\s+paid|you\\s+sent|debit\\s+alert|collect\\s+request|has\\s+requested|requesting\\s+money|autopay\\s+mandate|declined|failed|reversed)\\b",
+    // Hard outgoing / failed / request indicators that are never incoming credits
+    private static final Pattern HARD_DEBIT_PATTERN = Pattern.compile(
+        "\\b(debited|deducted|spent|withdrawn|you\\s+paid|you\\s+sent|debit\\s+alert|collect\\s+request|has\\s+requested|requesting\\s+money|autopay\\s+mandate|declined|failed|reversed)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    // Outgoing transfer phrases unless explicitly directed to your own account
+    private static final Pattern SOFT_OUTGOING_PATTERN = Pattern.compile(
+        "\\b(?:paid\\s+to|sent\\s+to|transferred\\s+to)\\s+(?!your\\b|you\\b|a/c\\b|acct\\b)",
         Pattern.CASE_INSENSITIVE
     );
 
     private static final Pattern CREDIT_PATTERN = Pattern.compile(
-        "\\b(credited|received|deposited|paid\\s+you|sent\\s+you|has\\s+paid|money\\s+received|payment\\s+received|received\\s+from|credited\\s+by|cr\\.?\\s+by|amt\\s+credited)\\b",
+        "\\b(credited|received|deposited|paid\\s+you|paid\\s+to\\s+you|sent\\s+you|sent\\s+to\\s+you|has\\s+paid|has\\s+sent\\s+(?:you\\s+)?(?:rs\\.?|inr|₹)|money\\s+received|payment\\s+received|received\\s+from|credited\\s+by|credited\\s+with|credited\\s+to|cr\\.?\\s+(?:by|to|of|rs\\.?|inr|₹|\\d)|amt\\s+credited|upi\\s+credit|credit\\s+alert|transferred\\s+to\\s+your)\\b",
         Pattern.CASE_INSENSITIVE
     );
 
     private static final Pattern[] AMOUNT_PATTERNS = new Pattern[] {
+        // Explicit currency prefix: Rs. 250.00, INR 1.00, ₹10
         Pattern.compile("(?:rs\\.?|inr|₹)\\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?|[0-9]+(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
-        Pattern.compile("(?:received|credited|deposited|paid\\s+you|sent\\s+you)\\s+(?:rs\\.?|inr|₹)?\\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?|[0-9]+(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        // SBI & Indian bank format without currency symbol: "credited by 1.00", "credited with 500", "received 250"
+        Pattern.compile("(?:received|credited|deposited|paid\\s+you|sent\\s+you|cr\\.?)\\s+(?:(?:by|with|of|for)\\s+)?(?:rs\\.?|inr|₹)?\\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?|[0-9]+(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        // Currency suffix: 250 Rs, 100.00 INR, 50 rupees
         Pattern.compile("([0-9]{1,3}(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?|[0-9]+(?:\\.[0-9]{1,2})?)\\s*(?:rs\\.?|inr|rupees?)", Pattern.CASE_INSENSITIVE)
     };
 
     private static final Pattern UTR_PATTERN = Pattern.compile(
-        "(?:utr|upi\\s*ref(?:\\.?\\s*no\\.?)?|ref(?:\\.?\\s*no\\.?)?|rrn|txn\\s*id)[:\\s#-]*([A-Za-z0-9]{8,24})",
+        "(?:utr|upi\\s*ref(?:\\.?\\s*no\\.?)?|ref(?:\\.?\\s*no\\.?)?|refno|rrn|txn\\s*id)[:\\s#-]*([A-Za-z0-9]{8,24})",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -173,47 +247,83 @@ public final class PaymentNotificationParser {
         boolean allowUpiApps,
         boolean allowBankSms
     ) {
-        if (packageName == null) return null;
+        return parseWithReason(packageName, title, "", body, allowUpiApps, allowBankSms).payment;
+    }
 
-        String lowerPkg = packageName.toLowerCase(Locale.ROOT);
-        boolean isUpiApp = UPI_APP_PACKAGES.contains(packageName);
-        boolean isSmsApp =
-            SMS_APP_PACKAGES.contains(packageName) ||
-            lowerPkg.endsWith(".mms") ||
-            lowerPkg.endsWith(".messaging") ||
-            lowerPkg.contains("smsorganizer");
-
-        if (isUpiApp && !allowUpiApps) return null;
-        if (isSmsApp && !allowBankSms) return null;
-        if (!isUpiApp && !isSmsApp) return null;
-
-        String safeTitle = title == null ? "" : title.trim();
-        String safeBody = body == null ? "" : body.trim();
-        String combined = (safeTitle + " " + safeBody).trim();
-        if (combined.length() < 8) return null;
-
-        // For SMS notifications, strictly verify the sender is a bank/UPI header and NOT a personal number
-        if (isSmsApp && !isOfficialBankSmsSender(safeTitle)) {
-            return null;
+    public static ParseOutcome parseWithReason(
+        String packageName,
+        String title,
+        String altSender,
+        String body,
+        boolean allowUpiApps,
+        boolean allowBankSms
+    ) {
+        if (packageName == null || packageName.isEmpty()) {
+            return new ParseOutcome(null, "empty_pkg");
         }
 
-        // Block OTPs and debits/outgoing payments
-        if (OTP_PATTERN.matcher(combined).find()) return null;
-        if (DEBIT_PATTERN.matcher(combined).find()) return null;
+        String lowerPkg = packageName.toLowerCase(Locale.ROOT);
+        if (EXCLUDED_CHAT_PACKAGES.contains(lowerPkg)) {
+            return new ParseOutcome(null, "excluded_chat");
+        }
+
+        boolean isSmsApp = isSmsAppPackage(packageName, lowerPkg);
+        boolean isUpiApp = !isSmsApp && isUpiOrBankPackage(packageName, lowerPkg);
+
+        if (isUpiApp && !allowUpiApps) return new ParseOutcome(null, "upi_disabled");
+        if (isSmsApp && !allowBankSms) return new ParseOutcome(null, "sms_disabled");
+        if (!isUpiApp && !isSmsApp) return new ParseOutcome(null, "ignored_pkg:" + packageName);
+
+        String safeTitle = title == null ? "" : title.trim();
+        String safeAlt = altSender == null ? "" : altSender.trim();
+        String safeBody = body == null ? "" : body.trim();
+        String combined = (safeTitle + " " + safeBody).trim();
+        if (combined.length() < 6) {
+            return new ParseOutcome(null, "too_short");
+        }
+
+        // For SMS notifications, strictly verify the sender is a bank/UPI header and NOT a personal number
+        if (isSmsApp) {
+            boolean senderOk =
+                isOfficialBankSmsSender(safeTitle, safeBody) ||
+                (!safeAlt.isEmpty() && isOfficialBankSmsSender(safeAlt, safeBody));
+            if (!senderOk) {
+                return new ParseOutcome(null, "ignored_sender:" + safeTitle);
+            }
+        }
+
+        // Block OTPs and outgoing debits/requests
+        if (OTP_PATTERN.matcher(combined).find()) {
+            return new ParseOutcome(null, "blocked_otp");
+        }
+        if (HARD_DEBIT_PATTERN.matcher(combined).find()) {
+            return new ParseOutcome(null, "blocked_debit");
+        }
 
         // Must clearly state a credit / received payment
-        if (!CREDIT_PATTERN.matcher(combined).find()) return null;
+        boolean hasCredit = CREDIT_PATTERN.matcher(combined).find();
+        if (!hasCredit) {
+            return new ParseOutcome(null, "no_credit_keyword");
+        }
+
+        // Guard against outgoing phrases unless message explicitly confirms incoming credit
+        if (SOFT_OUTGOING_PATTERN.matcher(combined).find() && !combined.toLowerCase(Locale.ROOT).contains("credited") && !combined.toLowerCase(Locale.ROOT).contains("received")) {
+            return new ParseOutcome(null, "blocked_outgoing");
+        }
 
         double amount = extractAmount(combined);
-        if (amount <= 0 || amount > 10_000_000d) return null;
+        if (amount <= 0 || amount > 10_000_000d) {
+            return new ParseOutcome(null, "no_amount_found");
+        }
 
         String provider = resolveProvider(packageName, combined);
         String referenceId = extractReferenceId(combined);
         String payerName = extractPayerName(safeTitle, safeBody);
         String sourceType = isUpiApp ? "upi_app" : "bank_sms";
+        boolean hasUtr = !referenceId.isEmpty();
 
         String dedupKey;
-        if (!referenceId.isEmpty()) {
+        if (hasUtr) {
             dedupKey = "utr:" + referenceId.toUpperCase(Locale.ROOT);
         } else {
             String normalizedBody = combined
@@ -229,21 +339,48 @@ public final class PaymentNotificationParser {
             );
         }
 
-        return new ParsedPayment(
+        ParsedPayment parsed = new ParsedPayment(
             amount,
             provider,
             payerName,
             referenceId,
             sourceType,
             combined.length() > 280 ? combined.substring(0, 280) : combined,
-            dedupKey
+            dedupKey,
+            hasUtr
         );
+        return new ParseOutcome(parsed, "matched:" + amount);
+    }
+
+    private static boolean isSmsAppPackage(String packageName, String lowerPkg) {
+        if (SMS_APP_PACKAGES.contains(packageName)) return true;
+        return lowerPkg.endsWith(".mms")
+            || lowerPkg.endsWith(".messaging")
+            || lowerPkg.endsWith(".message")
+            || lowerPkg.contains("smsorganizer")
+            || lowerPkg.contains(".sms.")
+            || lowerPkg.endsWith(".sms")
+            || lowerPkg.contains("conversations");
+    }
+
+    private static boolean isUpiOrBankPackage(String packageName, String lowerPkg) {
+        if (UPI_APP_PACKAGES.contains(packageName)) return true;
+        for (String hint : UPI_BANK_PACKAGE_HINTS) {
+            if (lowerPkg.contains(hint)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static boolean isOfficialBankSmsSender(String senderRaw) {
+        return isOfficialBankSmsSender(senderRaw, "");
+    }
+
+    public static boolean isOfficialBankSmsSender(String senderRaw, String bodyRaw) {
         if (senderRaw == null) return false;
         String sender = senderRaw.trim().toUpperCase(Locale.ROOT);
-        if (sender.length() < 3 || sender.length() > 36) return false;
+        if (sender.length() < 3 || sender.length() > 40) return false;
 
         // Personal mobile numbers always contain 7+ consecutive digits
         if (PHONE_NUMBER_PATTERN.matcher(sender).find()) return false;
@@ -255,8 +392,17 @@ public final class PaymentNotificationParser {
             }
         }
 
-        // Fallback: official Indian TRAI DLT header format (e.g., AX-INDUSB, VM-HDFCBK-S)
-        return DLT_SENDER_PATTERN.matcher(sender).matches();
+        // Official Indian TRAI DLT header format (e.g., AX-INDUSB, VM-HDFCBK-S, CP-SIB-S)
+        if (DLT_SENDER_PATTERN.matcher(sender).matches()) {
+            return true;
+        }
+
+        // Official 5-6 digit Indian bank SMS shortcodes (e.g. 567676, 56161) only with banking body context
+        if (SHORTCODE_PATTERN.matcher(sender).matches() && bodyRaw != null) {
+            return BANK_BODY_CONTEXT_PATTERN.matcher(bodyRaw).find();
+        }
+
+        return false;
     }
 
     private static double extractAmount(String text) {
@@ -333,14 +479,15 @@ public final class PaymentNotificationParser {
     }
 
     private static String resolveProvider(String packageName, String combined) {
-        if (packageName.contains("paisa")) return "Google Pay";
-        if (packageName.contains("phonepe")) return "PhonePe";
-        if (packageName.contains("paytm")) return "Paytm";
-        if (packageName.contains("npci.upiapp")) return "BHIM";
-        if (packageName.contains("bharatpe")) return "BharatPe";
-        if (packageName.contains("amazon")) return "Amazon Pay";
-        if (packageName.contains("dreamplug")) return "CRED";
-        if (packageName.contains("super.payments")) return "super.money";
+        String lowerPkg = packageName.toLowerCase(Locale.ROOT);
+        if (lowerPkg.contains("paisa")) return "Google Pay";
+        if (lowerPkg.contains("phonepe")) return "PhonePe";
+        if (lowerPkg.contains("paytm")) return "Paytm";
+        if (lowerPkg.contains("npci.upiapp")) return "BHIM";
+        if (lowerPkg.contains("bharatpe")) return "BharatPe";
+        if (lowerPkg.contains("amazon")) return "Amazon Pay";
+        if (lowerPkg.contains("dreamplug")) return "CRED";
+        if (lowerPkg.contains("super.payments")) return "super.money";
 
         String lower = combined.toLowerCase(Locale.ROOT);
         if (lower.contains("google pay") || lower.contains("gpay")) return "Google Pay";

@@ -511,11 +511,31 @@ export function SoundboxView({
             {nativeStatus.isNativeAndroid ? (
               <div className="space-y-4">
                 {nativeStatus.hasPermission ? (
-                  <div className="space-y-2">
+                  <div className="space-y-2.5">
+                    {nativeStatus.serviceConnected === false && (
+                      <div className="space-y-2.5 p-3.5 rounded-xl bg-amber-50 border border-amber-200">
+                        <p className="text-xs font-medium text-amber-950 leading-relaxed">
+                          Android paused the background notification reader after reinstalling. Tap below, turn <strong>BiAp Sound</strong> <strong>OFF</strong> and back <strong>ON</strong> once to reconnect live alerts.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void onOpenNotificationAccess()}
+                          className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-xl hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer min-h-[42px]"
+                        >
+                          <Settings className="w-3.5 h-3.5 shrink-0" />
+                          <span>Reconnect Notification Access</span>
+                        </button>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200">
                       <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900">
                         <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                        <span>Notification Access active — speaks automatically even when screen is off</span>
+                        <span>
+                          {nativeStatus.serviceConnected === false
+                            ? 'Notification Access allowed — waiting for Android to reconnect reader'
+                            : 'Notification Access active — speaks automatically even when screen is off'}
+                        </span>
                       </div>
                       <button
                         type="button"

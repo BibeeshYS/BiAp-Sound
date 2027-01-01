@@ -1,6 +1,8 @@
 package com.biapsound.upialert;
 
 import android.app.Notification;
+import android.app.Person;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.media.AudioAttributes;
@@ -50,12 +52,37 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     public static final String KEY_ALLOW_BANK_SMS = "allowBankSms";
     public static final String KEY_PENDING_PAYMENTS = "pendingPayments";
 
-    private static final long DEDUP_WINDOW_MS = 90_000L;
+    private static final long DEDUP_UTR_WINDOW_MS = 300_000L;
+    private static final long DEDUP_TEXT_WINDOW_MS = 15_000L;
     private static final int MAX_PENDING_QUEUE = 50;
     private static final long NOTIFICATION_SPEECH_DELAY_MS = 450L;
     private static final long TTS_STALE_REFRESH_MS = 45_000L;
+    private static final long TTS_INIT_WATCHDOG_MS = 2_500L;
 
     private static final Map<String, Long> recentDedupMap = new HashMap<>();
+    private static volatile boolean listenerConnected = false;
+    private static volatile String lastReaderEvent = "waiting";
+
+    public static boolean isListenerConnected() {
+        return listenerConnected;
+    }
+
+    public static String getLastReaderEvent() {
+        return lastReaderEvent;
+    }
+
+    public static void requestRebindIfNeeded(Context context) {
+        if (context == null || listenerConnected) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                NotificationListenerService.requestRebind(
+                    new ComponentName(context.getApplicationContext(), PaymentNotificationListenerService.class)
+                );
+            } catch (Exception ignored) {
+                // Best-effort rebind
+            }
+        }
+    }
 
     public static final class SpeechPlan {
         public final String resolvedLanguage;
@@ -100,6 +127,8 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
 
+    private Runnable ttsInitWatchdog;
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -110,11 +139,21 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
+        listenerConnected = true;
+        lastReaderEvent = "connected";
         mainHandler.post(this::initTtsOnMainThread);
     }
 
     @Override
+    public void onListenerDisconnected() {
+        listenerConnected = false;
+        lastReaderEvent = "disconnected";
+        super.onListenerDisconnected();
+    }
+
+    @Override
     public void onDestroy() {
+        listenerConnected = false;
         mainHandler.removeCallbacksAndMessages(null);
         inflightUtterances.clear();
         releaseAudioFocus();
@@ -132,6 +171,13 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         super.onDestroy();
     }
 
+    private void cancelTtsWatchdog() {
+        if (ttsInitWatchdog != null) {
+            mainHandler.removeCallbacks(ttsInitWatchdog);
+            ttsInitWatchdog = null;
+        }
+    }
+
     private void initTtsOnMainThread() {
         initTtsOnMainThread(null);
     }
@@ -142,6 +188,8 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
 
         ttsInitializing = true;
         ttsInitFailed = false;
+        cancelTtsWatchdog();
+
         if (tts != null) {
             try {
                 tts.shutdown();
@@ -151,7 +199,19 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             tts = null;
         }
 
+        // Guard against OEM ROMs where background TTS init silently stalls without invoking callback
+        ttsInitWatchdog = () -> {
+            if (ttsInitializing && !speechQueue.isEmpty()) {
+                ttsInitializing = false;
+                ttsReady = false;
+                ttsInitFailed = true;
+                deliverPendingQueueWithoutNativeSpeech();
+            }
+        };
+        mainHandler.postDelayed(ttsInitWatchdog, TTS_INIT_WATCHDOG_MS);
+
         TextToSpeech.OnInitListener listener = status -> mainHandler.post(() -> {
+            cancelTtsWatchdog();
             ttsInitializing = false;
             if (status == TextToSpeech.SUCCESS && tts != null) {
                 ttsReady = true;
@@ -181,6 +241,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
                 tts = new TextToSpeech(getApplicationContext(), listener);
             }
         } catch (Exception ignored) {
+            cancelTtsWatchdog();
             ttsInitializing = false;
             ttsReady = false;
             ttsInitFailed = true;
@@ -307,15 +368,15 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
+        listenerConnected = true;
         if (sbn == null) return;
 
         Notification notification = sbn.getNotification();
         if (notification == null) return;
 
-        // Skip ongoing or grouped summary notifications to avoid false duplicates
+        // Skip ongoing persistent notifications (calls, music, foreground services)
         int flags = notification.flags;
         if ((flags & Notification.FLAG_ONGOING_EVENT) != 0) return;
-        if ((flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
 
         String packageName = sbn.getPackageName();
         if (packageName == null || packageName.equals(getPackageName())) return;
@@ -331,15 +392,20 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         if (extras == null) return;
 
         CharSequence titleCs = extras.getCharSequence(Notification.EXTRA_TITLE);
+        CharSequence convTitleCs = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
+        CharSequence subTextCs = extras.getCharSequence(Notification.EXTRA_SUB_TEXT);
         CharSequence bigTextCs = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
         CharSequence textCs = extras.getCharSequence(Notification.EXTRA_TEXT);
 
-        String title = titleCs != null ? titleCs.toString() : "";
+        String title = titleCs != null ? titleCs.toString().trim() : "";
+        String altSender = convTitleCs != null && convTitleCs.length() > 0
+            ? convTitleCs.toString().trim()
+            : (subTextCs != null ? subTextCs.toString().trim() : "");
         String body = bigTextCs != null && bigTextCs.length() > 0
-            ? bigTextCs.toString()
-            : (textCs != null ? textCs.toString() : "");
+            ? bigTextCs.toString().trim()
+            : (textCs != null ? textCs.toString().trim() : "");
 
-        // Google Messages & Samsung Messages often place the latest SMS inside EXTRA_MESSAGES
+        // Google Messages & Samsung Messages place the latest SMS inside EXTRA_MESSAGES (MessagingStyle)
         Parcelable[] msgParcelables = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
         if (msgParcelables != null && msgParcelables.length > 0) {
             Parcelable latest = msgParcelables[msgParcelables.length - 1];
@@ -347,12 +413,26 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
                 Bundle msgBundle = (Bundle) latest;
                 CharSequence latestText = msgBundle.getCharSequence("text");
                 if (latestText != null && latestText.length() > 0) {
-                    body = latestText.toString();
+                    body = latestText.toString().trim();
                 }
-                if (title.isEmpty()) {
-                    CharSequence sender = msgBundle.getCharSequence("sender");
-                    if (sender != null && sender.length() > 0) {
-                        title = sender.toString();
+                CharSequence senderCs = msgBundle.getCharSequence("sender");
+                if (senderCs != null && senderCs.length() > 0) {
+                    if (title.isEmpty()) {
+                        title = senderCs.toString().trim();
+                    } else if (altSender.isEmpty()) {
+                        altSender = senderCs.toString().trim();
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    Parcelable personParcel = msgBundle.getParcelable("sender_person");
+                    if (personParcel instanceof Person) {
+                        CharSequence personName = ((Person) personParcel).getName();
+                        if (personName != null && personName.length() > 0) {
+                            if (title.isEmpty()) {
+                                title = personName.toString().trim();
+                            } else if (altSender.isEmpty()) {
+                                altSender = personName.toString().trim();
+                            }
+                        }
                     }
                 }
             }
@@ -372,20 +452,31 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             }
         }
 
-        PaymentNotificationParser.ParsedPayment parsed = PaymentNotificationParser.parse(
+        PaymentNotificationParser.ParseOutcome outcome = PaymentNotificationParser.parseWithReason(
             packageName,
             title,
+            altSender,
             body,
             allowUpiApps,
             allowBankSms
         );
-        if (parsed == null) return;
+        PaymentNotificationParser.ParsedPayment parsed = outcome.payment;
+        if (parsed == null) {
+            if (!outcome.reason.startsWith("ignored_pkg:") && !"excluded_chat".equals(outcome.reason)) {
+                lastReaderEvent = outcome.reason;
+            }
+            return;
+        }
 
         float minAmount = prefs.getFloat(KEY_MIN_AMOUNT, 1.0f);
-        if (parsed.amount < minAmount) return;
+        if (parsed.amount < minAmount) {
+            lastReaderEvent = "below_min_amount";
+            return;
+        }
 
-        if (isDuplicate(parsed.dedupKey)) return;
+        if (isDuplicate(parsed.dedupKey, parsed.hasUtr)) return;
 
+        lastReaderEvent = "matched_" + formatAmount(parsed.amount);
         long postTime = sbn.getPostTime();
         QueuedAnnouncement queued = new QueuedAnnouncement(parsed, postTime);
 
@@ -550,16 +641,18 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         );
     }
 
-    private synchronized boolean isDuplicate(String dedupKey) {
+    private synchronized boolean isDuplicate(String dedupKey, boolean hasUtr) {
         long now = System.currentTimeMillis();
+        long windowMs = hasUtr ? DEDUP_UTR_WINDOW_MS : DEDUP_TEXT_WINDOW_MS;
         Iterator<Map.Entry<String, Long>> it = recentDedupMap.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<String, Long> entry = it.next();
-            if (now - entry.getValue() > DEDUP_WINDOW_MS) {
+            if (now - entry.getValue() > DEDUP_UTR_WINDOW_MS) {
                 it.remove();
             }
         }
-        if (recentDedupMap.containsKey(dedupKey)) {
+        Long prev = recentDedupMap.get(dedupKey);
+        if (prev != null && (now - prev) < windowMs) {
             return true;
         }
         recentDedupMap.put(dedupKey, now);

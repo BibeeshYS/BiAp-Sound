@@ -51,6 +51,10 @@ public class PaymentAlertPlugin extends Plugin {
     public void load() {
         super.load();
         activeInstance = new WeakReference<>(this);
+        Context ctx = getContext();
+        if (ctx != null && isNotificationListenerEnabled(ctx)) {
+            PaymentNotificationListenerService.requestRebindIfNeeded(ctx);
+        }
     }
 
     @Override
@@ -264,9 +268,16 @@ public class PaymentAlertPlugin extends Plugin {
             pendingCount = 0;
         }
 
+        boolean hasPermission = isNotificationListenerEnabled(ctx);
+        if (hasPermission) {
+            PaymentNotificationListenerService.requestRebindIfNeeded(ctx);
+        }
+
         JSObject ret = new JSObject();
         ret.put("isNativeAndroid", true);
-        ret.put("hasPermission", isNotificationListenerEnabled(ctx));
+        ret.put("hasPermission", hasPermission);
+        ret.put("serviceConnected", PaymentNotificationListenerService.isListenerConnected());
+        ret.put("lastReaderEvent", PaymentNotificationListenerService.getLastReaderEvent());
         ret.put("enabled", prefs.getBoolean(PaymentNotificationListenerService.KEY_ENABLED, true));
         ret.put("allowUpiApps", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_UPI_APPS, true));
         ret.put("allowBankSms", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true));
