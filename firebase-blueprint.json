@@ -2,7 +2,7 @@
   "entities": {
     "MerchantProfile": {
       "title": "MerchantProfile",
-      "description": "Registered seller profile with mobile number, UPI ID, and instant voice alert preferences.",
+      "description": "Registered seller profile with mobile number, UPI ID, instant voice alert preferences, and owner-controlled prepaid subscription validity.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -11,6 +11,11 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sellerEmail": {
+          "type": "string",
+          "description": "Authenticated Google email address of the seller.",
+          "maxLength": 120
         },
         "shopName": {
           "type": "string",
@@ -78,6 +83,20 @@
         "minAlertAmount": {
           "type": "number",
           "description": "Minimum payment amount required to trigger a voice alert."
+        },
+        "subscriptionStatus": {
+          "type": "string",
+          "description": "Prepaid validity status of the seller (granted one-time 15-day free trial on initial registration; owner-controlled thereafter).",
+          "enum": ["active", "inactive", "suspended"]
+        },
+        "subscriptionValidUntilMs": {
+          "type": "number",
+          "description": "UTC epoch timestamp in milliseconds until which the seller can use BiAp Sound (one-time 15-day free trial on initial registration; owner-controlled thereafter)."
+        },
+        "subscriptionPlanLabel": {
+          "type": "string",
+          "description": "Display label of the active or last plan (e.g. '15 Days Free Trial' or owner-approved prepaid plan).",
+          "maxLength": 60
         },
         "createdAt": {
           "type": "string",
@@ -206,6 +225,185 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SubscriptionConfig": {
+      "title": "SubscriptionConfig",
+      "description": "Owner-managed prepaid plan pricing, validity enforcement, and configurable UPI collection settings.",
+      "type": "object",
+      "properties": {
+        "prepaidEnabled": {
+          "type": "boolean",
+          "description": "Whether active prepaid validity is required for sellers to use BiAp Sound."
+        },
+        "upiPaymentEnabled": {
+          "type": "boolean",
+          "description": "Whether seller-facing UPI QR/app recharge payment is enabled by the owner."
+        },
+        "billingUpiId": {
+          "type": "string",
+          "description": "Owner's configurable UPI ID for receiving seller prepaid recharges.",
+          "maxLength": 100,
+          "pattern": "^([a-zA-Z0-9._\\-]{2,64}@[a-zA-Z0-9.\\-]{2,32})?$"
+        },
+        "billingPayeeName": {
+          "type": "string",
+          "description": "Display name shown on the owner's prepaid recharge UPI QR.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "billingNote": {
+          "type": "string",
+          "description": "Optional owner instructions or support contact shown on the recharge prompt.",
+          "maxLength": 200
+        },
+        "plan30Days": {
+          "type": "number",
+          "description": "Validity duration in days for the monthly prepaid plan (default 30)."
+        },
+        "plan30Price": {
+          "type": "number",
+          "description": "Price in INR for the 30-day prepaid plan (default 99)."
+        },
+        "plan90Days": {
+          "type": "number",
+          "description": "Validity duration in days for the quarterly prepaid plan (default 90)."
+        },
+        "plan90Price": {
+          "type": "number",
+          "description": "Price in INR for the 90-day prepaid plan (default 249)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest subscription config update."
+        }
+      },
+      "required": [
+        "prepaidEnabled",
+        "upiPaymentEnabled",
+        "billingUpiId",
+        "billingPayeeName",
+        "billingNote",
+        "plan30Days",
+        "plan30Price",
+        "plan90Days",
+        "plan90Price",
+        "updatedAt"
+      ]
+    },
+    "RechargeRequest": {
+      "title": "RechargeRequest",
+      "description": "Seller prepaid UPI recharge submission awaiting owner approval and validity activation.",
+      "type": "object",
+      "properties": {
+        "sellerId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the requesting seller.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sellerEmail": {
+          "type": "string",
+          "description": "Email address of the requesting seller.",
+          "maxLength": 120
+        },
+        "shopName": {
+          "type": "string",
+          "description": "Shop name of the requesting seller.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "mobileNumber": {
+          "type": "string",
+          "description": "Registered mobile number of the requesting seller.",
+          "maxLength": 20,
+          "pattern": "^(\\+?[0-9]{10,15})?$"
+        },
+        "planCode": {
+          "type": "string",
+          "description": "Selected prepaid plan code.",
+          "enum": ["plan_30", "plan_90"]
+        },
+        "planDays": {
+          "type": "number",
+          "description": "Number of validity days requested."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Plan amount in INR."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "description": "Payment method used for recharge.",
+          "enum": ["upi"]
+        },
+        "utrReference": {
+          "type": "string",
+          "description": "Optional UPI UTR/reference ID submitted by the seller after paying.",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Approval workflow state of the recharge request.",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "adminNote": {
+          "type": "string",
+          "description": "Optional note left by the owner when approving or rejecting.",
+          "maxLength": 140
+        },
+        "reviewedBy": {
+          "type": "string",
+          "description": "Owner email or UID that reviewed the request.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the request was submitted."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update."
+        }
+      },
+      "required": [
+        "sellerId",
+        "sellerEmail",
+        "shopName",
+        "mobileNumber",
+        "planCode",
+        "planDays",
+        "amount",
+        "paymentMethod",
+        "utrReference",
+        "status",
+        "adminNote",
+        "reviewedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Explicit Firestore admin allowlist record for owner-level service management.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Verified email address of the admin.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was added."
+        }
+      },
+      "required": ["email", "createdAt"]
     }
   },
   "firestore": {
@@ -213,13 +411,31 @@
       "schema": {
         "$ref": "#/entities/MerchantProfile"
       },
-      "description": "Stores each seller's registered mobile number, UPI ID, shop name, and voice alert preferences, strictly scoped to the authenticated owner."
+      "description": "Stores each seller's registered mobile number, UPI ID, shop name, voice alert preferences, and owner-controlled prepaid validity."
     },
     "/merchants/{merchantId}/payments/{paymentId}": {
       "schema": {
         "$ref": "#/entities/Payment"
       },
       "description": "Subcollection of UPI payments received by the seller."
+    },
+    "/appConfig/{configId}": {
+      "schema": {
+        "$ref": "#/entities/SubscriptionConfig"
+      },
+      "description": "Singleton owner-managed prepaid service and configurable UPI billing configuration (doc ID: subscription)."
+    },
+    "/rechargeRequests/{requestId}": {
+      "schema": {
+        "$ref": "#/entities/RechargeRequest"
+      },
+      "description": "Seller prepaid recharge requests submitted for owner approval and validity activation."
+    },
+    "/admins/{adminId}": {
+      "schema": {
+        "$ref": "#/entities/AdminUser"
+      },
+      "description": "Optional owner-managed admin allowlist."
     }
   }
 }

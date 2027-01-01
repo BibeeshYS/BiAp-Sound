@@ -17,6 +17,13 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isOwnerAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'bibeeshys@gmail.com'
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -52,8 +59,28 @@ service cloud.firestore {
       return val is string && val in ['received', 'refunded'];
     }
 
+    function isValidSubscriptionStatus(val) {
+      return val is string && val in ['active', 'inactive', 'suspended'];
+    }
+
+    function isValidPlanCode(val) {
+      return val is string && val in ['plan_30', 'plan_90'];
+    }
+
+    function isValidRechargeStatus(val) {
+      return val is string && val in ['pending', 'approved', 'rejected'];
+    }
+
+    // Seller may only submit a recharge request if inactive/expired OR within 3 days (+10 min clock tolerance) of expiry
+    function isEligibleForRecharge(merchantData) {
+      return !('subscriptionStatus' in merchantData)
+        || merchantData.subscriptionStatus != 'active'
+        || !('subscriptionValidUntilMs' in merchantData)
+        || merchantData.subscriptionValidUntilMs <= request.time.toMillis() + 259800000;
+    }
+
     // --- Validation Blueprints ---
-    function isValidMerchantProfile(data) {
+    function isValidMerchantProfile(data, expectedOwnerUid) {
       return data.keys().hasAll([
         'ownerId', 'shopName', 'mobileNumber', 'upiId', 'registrationComplete',
         'currency', 'language', 'voiceRate', 'voiceVolume', 'chimeStyle',
@@ -61,13 +88,15 @@ service cloud.firestore {
         'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'ownerId', 'shopName', 'mobileNumber', 'upiId', 'registrationComplete',
+        'ownerId', 'sellerEmail', 'shopName', 'mobileNumber', 'upiId', 'registrationComplete',
         'currency', 'language', 'voiceRate', 'voiceVolume', 'chimeStyle',
         'announcePayer', 'announceMethod', 'minAlertAmount',
+        'subscriptionStatus', 'subscriptionValidUntilMs', 'subscriptionPlanLabel',
         'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerId)
-      && data.ownerId == request.auth.uid
+      && data.ownerId == expectedOwnerUid
+      && (!('sellerEmail' in data) || (data.sellerEmail is string && data.sellerEmail.size() <= 120))
       && data.shopName is string && data.shopName.size() >= 1 && data.shopName.size() <= 80
       && data.mobileNumber is string && data.mobileNumber.size() <= 20
       && data.mobileNumber.matches('^(\\+?[0-9]{10,15})?$')
@@ -82,6 +111,9 @@ service cloud.firestore {
       && data.announcePayer is bool
       && data.announceMethod is bool
       && data.minAlertAmount is number && data.minAlertAmount >= 0 && data.minAlertAmount <= 1000000
+      && (!('subscriptionStatus' in data) || isValidSubscriptionStatus(data.subscriptionStatus))
+      && (!('subscriptionValidUntilMs' in data) || (data.subscriptionValidUntilMs is number && data.subscriptionValidUntilMs >= 0 && data.subscriptionValidUntilMs <= 4102444800000))
+      && (!('subscriptionPlanLabel' in data) || (data.subscriptionPlanLabel is string && data.subscriptionPlanLabel.size() <= 60))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -116,40 +148,227 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidSubscriptionConfig(data) {
+      return data.keys().hasAll([
+        'prepaidEnabled', 'upiPaymentEnabled', 'billingUpiId',
+        'billingPayeeName', 'billingNote',
+        'plan30Days', 'plan30Price', 'plan90Days', 'plan90Price',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'prepaidEnabled', 'upiPaymentEnabled', 'billingUpiId',
+        'billingPayeeName', 'billingNote',
+        'plan30Days', 'plan30Price', 'plan90Days', 'plan90Price',
+        'updatedAt'
+      ])
+      && data.prepaidEnabled is bool
+      && data.upiPaymentEnabled is bool
+      && data.billingUpiId is string && data.billingUpiId.size() <= 100
+      && data.billingUpiId.matches('^([a-zA-Z0-9._\\-]{2,64}@[a-zA-Z0-9.\\-]{2,32})?$')
+      && data.billingPayeeName is string && data.billingPayeeName.size() >= 1 && data.billingPayeeName.size() <= 80
+      && data.billingNote is string && data.billingNote.size() <= 200
+      && data.plan30Days is number && data.plan30Days >= 1 && data.plan30Days <= 365
+      && data.plan30Price is number && data.plan30Price >= 1 && data.plan30Price <= 100000
+      && data.plan90Days is number && data.plan90Days >= 1 && data.plan90Days <= 730
+      && data.plan90Price is number && data.plan90Price >= 1 && data.plan90Price <= 100000
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidRechargeRequest(data) {
+      return data.keys().hasAll([
+        'sellerId', 'sellerEmail', 'shopName', 'mobileNumber',
+        'planCode', 'planDays', 'amount', 'paymentMethod',
+        'utrReference', 'status', 'adminNote', 'reviewedBy',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'sellerId', 'sellerEmail', 'shopName', 'mobileNumber',
+        'planCode', 'planDays', 'amount', 'paymentMethod',
+        'utrReference', 'status', 'adminNote', 'reviewedBy',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.sellerId)
+      && data.sellerEmail is string && data.sellerEmail.size() <= 120
+      && data.shopName is string && data.shopName.size() >= 1 && data.shopName.size() <= 80
+      && data.mobileNumber is string && data.mobileNumber.size() <= 20
+      && data.mobileNumber.matches('^(\\+?[0-9]{10,15})?$')
+      && isValidPlanCode(data.planCode)
+      && data.planDays is number && data.planDays >= 1 && data.planDays <= 730
+      && data.amount is number && data.amount >= 1 && data.amount <= 100000
+      && data.paymentMethod is string && data.paymentMethod == 'upi'
+      && data.utrReference is string && data.utrReference.size() <= 40
+      && data.utrReference.matches('^[a-zA-Z0-9_\\-]*$')
+      && isValidRechargeStatus(data.status)
+      && data.adminNote is string && data.adminNote.size() <= 140
+      && data.reviewedBy is string && data.reviewedBy.size() <= 120
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'createdAt'])
+      && data.keys().hasOnly(['email', 'createdAt'])
+      && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
+      && data.createdAt is timestamp;
+    }
+
+    // --- Collection: /admins/{adminId} ---
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (adminId == request.auth.uid || isOwnerAdmin());
+      allow list: if isOwnerAdmin();
+      allow create: if isOwnerAdmin()
+        && isValidId(adminId)
+        && isValidAdminUser(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isOwnerAdmin() && isValidId(adminId);
+    }
+
+    // --- Collection: /appConfig/{configId} ---
+    // Singleton owner-managed prepaid service config (doc ID: subscription)
+    match /appConfig/{configId} {
+      allow get: if isSignedIn() && isValidId(configId) && configId == 'subscription';
+      allow list: if false;
+
+      allow create: if isOwnerAdmin()
+        && isValidId(configId)
+        && configId == 'subscription'
+        && isValidSubscriptionConfig(incoming())
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwnerAdmin()
+        && isValidId(configId)
+        && configId == 'subscription'
+        && isValidSubscriptionConfig(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'prepaidEnabled', 'upiPaymentEnabled', 'billingUpiId',
+          'billingPayeeName', 'billingNote',
+          'plan30Days', 'plan30Price', 'plan90Days', 'plan90Price',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // --- Collection: /rechargeRequests/{requestId} ---
+    match /rechargeRequests/{requestId} {
+      allow get: if isSignedIn()
+        && isValidId(requestId)
+        && (existing().sellerId == request.auth.uid || isOwnerAdmin());
+
+      allow list: if isSignedIn()
+        && (existing().sellerId == request.auth.uid || isOwnerAdmin());
+
+      allow create: if isVerified()
+        && isValidId(requestId)
+        && isValidRechargeRequest(incoming())
+        && incoming().sellerId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().adminNote == ''
+        && incoming().reviewedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/merchants/$(request.auth.uid))
+        && isEligibleForRecharge(
+          get(/databases/$(database)/documents/merchants/$(request.auth.uid)).data
+        );
+
+      allow update: if isOwnerAdmin()
+        && isValidId(requestId)
+        && isValidRechargeRequest(incoming())
+        && incoming().sellerId == existing().sellerId
+        && incoming().sellerEmail == existing().sellerEmail
+        && incoming().shopName == existing().shopName
+        && incoming().mobileNumber == existing().mobileNumber
+        && incoming().planCode == existing().planCode
+        && incoming().planDays == existing().planDays
+        && incoming().amount == existing().amount
+        && incoming().paymentMethod == existing().paymentMethod
+        && incoming().utrReference == existing().utrReference
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (existing().status == 'pending' || isOwnerAdmin())
+        && (
+          // Action: Owner reviews and approves or rejects a prepaid recharge request
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'adminNote', 'reviewedBy', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isOwnerAdmin() && isValidId(requestId);
+    }
+
     // --- Collection: /merchants/{merchantId} ---
-    // Strictly owner-only read/write to isolate PII (mobileNumber)
+    // New sellers receive a one-time 15-day free trial upon completing initial registration.
+    // After registration, ONLY Owner Admin can manage prepaid validity fields.
     match /merchants/{merchantId} {
       function isMerchantSelf() {
         return isSignedIn() && merchantId == request.auth.uid;
       }
 
-      allow get: if isMerchantSelf() && isValidId(merchantId);
+      allow get: if isValidId(merchantId) && (isMerchantSelf() || isOwnerAdmin());
 
-      allow list: if false;
+      allow list: if isOwnerAdmin();
 
       allow create: if isVerified()
         && isValidId(merchantId)
         && merchantId == request.auth.uid
-        && isValidMerchantProfile(incoming())
+        && isValidMerchantProfile(incoming(), request.auth.uid)
+        && incoming().registrationComplete == false
+        && (!('subscriptionStatus' in incoming()) || incoming().subscriptionStatus == 'inactive')
+        && (!('subscriptionValidUntilMs' in incoming()) || incoming().subscriptionValidUntilMs == 0)
+        && (!('subscriptionPlanLabel' in incoming()) || incoming().subscriptionPlanLabel == '')
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
       allow update: if isVerified()
         && isValidId(merchantId)
-        && merchantId == request.auth.uid
-        && isValidMerchantProfile(incoming())
-        && existing().ownerId == request.auth.uid
+        && isValidMerchantProfile(incoming(), merchantId)
+        && existing().ownerId == merchantId
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: Register or Update Seller Mobile, UPI ID & Voice Preferences
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'shopName', 'mobileNumber', 'upiId', 'registrationComplete',
-            'currency', 'language', 'voiceRate', 'voiceVolume', 'chimeStyle',
-            'announcePayer', 'announceMethod', 'minAlertAmount',
-            'updatedAt'
-          ])
+          // Action 1 (Owner Admin): Activate, extend, or suspend seller prepaid validity
+          (
+            isOwnerAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'subscriptionStatus', 'subscriptionValidUntilMs', 'subscriptionPlanLabel', 'updatedAt'
+            ])
+          )
+          ||
+          // Action 2 (Seller Self — First Registration): Complete registration + activate one-time 15-day free trial
+          (
+            merchantId == request.auth.uid
+            && existing().registrationComplete == false
+            && incoming().registrationComplete == true
+            && (!('subscriptionStatus' in existing()) || existing().subscriptionStatus == 'inactive')
+            && (!('subscriptionValidUntilMs' in existing()) || existing().subscriptionValidUntilMs == 0)
+            && incoming().subscriptionStatus == 'active'
+            && incoming().subscriptionPlanLabel == '15 Days Free Trial'
+            && incoming().subscriptionValidUntilMs > request.time.toMillis()
+            && incoming().subscriptionValidUntilMs <= request.time.toMillis() + 1296900000
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'sellerEmail', 'shopName', 'mobileNumber', 'upiId', 'registrationComplete',
+              'currency', 'language', 'voiceRate', 'voiceVolume', 'chimeStyle',
+              'announcePayer', 'announceMethod', 'minAlertAmount',
+              'subscriptionStatus', 'subscriptionValidUntilMs', 'subscriptionPlanLabel',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 3 (Seller Self — Regular Settings Update): Update profile & voice preferences without touching validity or reverting registration
+          (
+            merchantId == request.auth.uid
+            && (existing().registrationComplete == false || incoming().registrationComplete == true)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'sellerEmail', 'shopName', 'mobileNumber', 'upiId', 'registrationComplete',
+              'currency', 'language', 'voiceRate', 'voiceVolume', 'chimeStyle',
+              'announcePayer', 'announceMethod', 'minAlertAmount',
+              'updatedAt'
+            ])
+          )
         );
 
       allow delete: if false;

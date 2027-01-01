@@ -7,6 +7,8 @@ import {
   LogOut,
   X,
   VolumeX,
+  ShieldCheck,
+  CalendarClock,
 } from 'lucide-react';
 import {
   auth,
@@ -15,6 +17,7 @@ import {
   signOutMerchant,
 } from './lib/firebase';
 import {
+  completeNewSellerRegistration,
   deletePayment,
   ensureMerchantProfile,
   markPaymentAnnounced,
@@ -42,6 +45,7 @@ import {
   openNativeGoogleAuth,
   openNotificationAccessSettings,
   requestNativeSmsPermission,
+  showAppValidityNotification,
   syncNativeAlertConfig,
   testNativeBackgroundVoice,
   type NativeAlertStatus,
@@ -50,12 +54,28 @@ import {
   type NativeVoiceTestResult,
 } from './lib/nativePaymentAlert';
 import {
+  submitRechargeRequest,
+  subscribeToMyRechargeRequests,
+  subscribeToSubscriptionConfig,
+} from './lib/subscriptionService';
+import {
+  DEFAULT_SUBSCRIPTION_CONFIG,
   VALIDATION,
+  canSellerRecharge,
   formatMoney,
+  formatValidityDate,
+  getRemainingValidityDays,
+  hasActiveValidity,
+  isFreeTrialPlan,
+  isInExpiryReminderWindow,
+  isOwnerEmail,
   type CreatePaymentInput,
   type MerchantProfile,
   type NavSection,
   type PaymentRecord,
+  type PrepaidPlanCode,
+  type RechargeRequest,
+  type SubscriptionConfig,
   type VoiceLanguageCode,
 } from './types';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -64,6 +84,9 @@ import { SellerRegistrationView } from './components/SellerRegistrationView';
 import { SoundboxView } from './components/SoundboxView';
 import { TransactionsView } from './components/TransactionsView';
 import { SettingsView } from './components/SettingsView';
+import { PrepaidRechargeView } from './components/PrepaidRechargeView';
+import { OwnerAdminView } from './components/OwnerAdminView';
+import { ValidityExpiryModal } from './components/ValidityExpiryModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { NativeAuthBridgeView } from './components/NativeAuthBridgeView';
 
@@ -94,7 +117,7 @@ function generateAuthNonce(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-const NAV_ITEMS: { id: NavSection; label: string; mobileLabel: string; icon: typeof Volume2 }[] = [
+const BASE_NAV_ITEMS: { id: NavSection; label: string; mobileLabel: string; icon: typeof Volume2 }[] = [
   { id: 'counter', label: 'Alerts & QR', mobileLabel: 'Alerts', icon: Volume2 },
   { id: 'transactions', label: 'History', mobileLabel: 'History', icon: ReceiptText },
   { id: 'settings', label: 'Settings', mobileLabel: 'Settings', icon: SlidersHorizontal },
@@ -125,6 +148,14 @@ function ConsoleApp() {
   const [profile, setProfile] = useState<MerchantProfile | null>(null);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [loadingPayments, setLoadingPayments] = useState(true);
+  const [subscriptionConfig, setSubscriptionConfig] = useState<SubscriptionConfig>(
+    DEFAULT_SUBSCRIPTION_CONFIG
+  );
+  const [configLoaded, setConfigLoaded] = useState(false);
+  const [myRechargeRequests, setMyRechargeRequests] = useState<RechargeRequest[]>([]);
+  const [showRenewScreen, setShowRenewScreen] = useState(false);
+  const [showExpiryPopup, setShowExpiryPopup] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [runtimeError, setRuntimeError] = useState<Error | null>(null);
 
   const [activeNav, setActiveNav] = useState<NavSection>('counter');
@@ -155,12 +186,40 @@ function ConsoleApp() {
     pendingCount: 0,
   }));
 
+  const isOwner = isOwnerEmail(user?.email);
+  const isValidityActive = hasActiveValidity(profile, nowMs);
+  const remainingValidityDays = getRemainingValidityDays(
+    profile?.subscriptionValidUntilMs ?? 0,
+    nowMs
+  );
+  const isPrepaidLocked = Boolean(
+    profile?.registrationComplete &&
+      !isOwner &&
+      subscriptionConfig.prepaidEnabled &&
+      !isValidityActive
+  );
+  const isInReminderWindow = Boolean(
+    profile?.registrationComplete &&
+      !isOwner &&
+      subscriptionConfig.prepaidEnabled &&
+      isInExpiryReminderWindow(profile, nowMs)
+  );
+  const canRechargeNow = Boolean(
+    profile?.registrationComplete &&
+      !isOwner &&
+      subscriptionConfig.prepaidEnabled &&
+      canSellerRecharge(profile, nowMs)
+  );
+  const onFreeTrial = isFreeTrialPlan(profile);
+
   const announcedIdsRef = useRef<Set<string>>(new Set());
   const suppressWebVoiceRefsRef = useRef<Set<string>>(new Set());
   const paymentsRef = useRef<PaymentRecord[]>(payments);
   const speakerEnabledRef = useRef<boolean>(speakerEnabled);
   const profileRef = useRef<MerchantProfile | null>(profile);
   const voiceUriRef = useRef<string>(preferredVoiceURI);
+  const isPrepaidLockedRef = useRef<boolean>(isPrepaidLocked);
+  const expiryPopupShownForUidRef = useRef<string | null>(null);
 
   useEffect(() => {
     paymentsRef.current = payments;
@@ -179,6 +238,28 @@ function ConsoleApp() {
   }, [preferredVoiceURI]);
 
   useEffect(() => {
+    isPrepaidLockedRef.current = isPrepaidLocked;
+    if (isPrepaidLocked) {
+      voiceEngine.stop();
+    }
+  }, [isPrepaidLocked]);
+
+  useEffect(() => {
+    const tick = () => setNowMs(Date.now());
+    const intervalId = window.setInterval(tick, 60_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        tick();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
+  useEffect(() => {
     return voiceEngine.subscribe(setVoiceState);
   }, []);
 
@@ -190,6 +271,12 @@ function ConsoleApp() {
         setProfile(null);
         setPayments([]);
         setLoadingPayments(true);
+        setConfigLoaded(false);
+        setMyRechargeRequests([]);
+        setShowRenewScreen(false);
+        setShowExpiryPopup(false);
+        setActiveNav('counter');
+        expiryPopupShownForUidRef.current = null;
         announcedIdsRef.current.clear();
         voiceEngine.stop();
       }
@@ -211,19 +298,42 @@ function ConsoleApp() {
 
   const uid = user?.uid ?? null;
   const displayName = user?.displayName ?? null;
+  const userEmail = user?.email ?? null;
 
   useEffect(() => {
     if (!authReady || !uid) return;
 
     let unsubProfile: (() => void) | undefined;
     let unsubPayments: (() => void) | undefined;
+    let unsubConfig: (() => void) | undefined;
+    let unsubMyRequests: (() => void) | undefined;
     let cancelled = false;
 
     const boot = async () => {
       try {
-        const ensured = await ensureMerchantProfile(uid, displayName);
+        const ensured = await ensureMerchantProfile(uid, displayName, userEmail);
         if (cancelled) return;
         setProfile(ensured);
+
+        unsubConfig = subscribeToSubscriptionConfig(
+          (nextCfg) => {
+            setSubscriptionConfig(nextCfg);
+            setConfigLoaded(true);
+          },
+          () => {
+            setConfigLoaded(true);
+          }
+        );
+
+        unsubMyRequests = subscribeToMyRechargeRequests(
+          uid,
+          (reqs) => {
+            setMyRechargeRequests(reqs);
+          },
+          () => {
+            // Keep existing requests on transient error
+          }
+        );
 
         unsubProfile = subscribeToMerchantProfile(
           uid,
@@ -245,7 +355,7 @@ function ConsoleApp() {
             }
 
             const currentProfile = profileRef.current;
-            if (!currentProfile || addedIds.length === 0) return;
+            if (!currentProfile || addedIds.length === 0 || isPrepaidLockedRef.current) return;
 
             addedIds.forEach((addedId) => {
               if (announcedIdsRef.current.has(addedId)) return;
@@ -297,8 +407,10 @@ function ConsoleApp() {
       cancelled = true;
       unsubProfile?.();
       unsubPayments?.();
+      unsubConfig?.();
+      unsubMyRequests?.();
     };
-  }, [authReady, uid, displayName, buildVoicePrefs]);
+  }, [authReady, uid, displayName, userEmail, buildVoicePrefs]);
 
   // Refresh Android NotificationListenerService status on load and when returning from Android Settings
   const refreshNativeStatus = useCallback(async () => {
@@ -321,24 +433,71 @@ function ConsoleApp() {
     };
   }, [refreshNativeStatus]);
 
-  // Mirror seller voice settings into Android SharedPreferences for background TTS
+  // Mirror seller voice settings & prepaid expiry into Android SharedPreferences for background TTS
+  // Automatically pauses native background alerts when seller prepaid validity is expired
   useEffect(() => {
     if (!profile) return;
     void syncNativeAlertConfig({
-      enabled: speakerEnabled,
+      enabled: speakerEnabled && !isPrepaidLocked,
       language: profile.language,
       voiceRate: profile.voiceRate,
       voiceVolume: profile.voiceVolume,
       minAlertAmount: profile.minAlertAmount,
       announcePayer: profile.announcePayer,
       announceMethod: profile.announceMethod,
+      prepaidEnforced: Boolean(!isOwner && subscriptionConfig.prepaidEnabled && profile.registrationComplete),
+      validUntilMs: profile.subscriptionValidUntilMs,
     });
-  }, [profile, speakerEnabled]);
+  }, [profile, speakerEnabled, isPrepaidLocked, isOwner, subscriptionConfig.prepaidEnabled]);
+
+  // Show expiry popup ONCE per login session and send daily app notification during the 3-day pre-expiry window
+  useEffect(() => {
+    if (!uid || !profile || !configLoaded || !isInReminderWindow) {
+      setShowExpiryPopup(false);
+      return;
+    }
+
+    if (expiryPopupShownForUidRef.current !== uid) {
+      expiryPopupShownForUidRef.current = uid;
+      setShowExpiryPopup(true);
+    }
+
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const notifStorageKey = `biapsound_expiry_notif_${uid}_${todayKey}`;
+    let alreadyNotifiedToday = false;
+    try {
+      alreadyNotifiedToday = window.localStorage.getItem(notifStorageKey) === '1';
+    } catch {
+      alreadyNotifiedToday = false;
+    }
+
+    if (!alreadyNotifiedToday) {
+      const days = getRemainingValidityDays(profile.subscriptionValidUntilMs, Date.now());
+      const planWord = isFreeTrialPlan(profile) ? '15-day free trial' : 'prepaid validity';
+      const title =
+        days <= 1
+          ? `BiAp Sound ${planWord} expires today`
+          : `BiAp Sound ${planWord} expires in ${days} days`;
+      const body = `Valid until ${formatValidityDate(
+        profile.subscriptionValidUntilMs
+      )}. Open BiAp Sound to recharge and keep UPI voice alerts active.`;
+
+      void showAppValidityNotification(title, body).then((shown) => {
+        if (shown) {
+          try {
+            window.localStorage.setItem(notifStorageKey, '1');
+          } catch {
+            // Ignore localStorage quota restrictions
+          }
+        }
+      });
+    }
+  }, [uid, profile, configLoaded, isInReminderWindow]);
 
   // Ingest verified background/live notifications from Android NotificationListenerService
   const ingestNativePayment = useCallback(
     async (detected: NativeDetectedPayment) => {
-      if (!uid || !profileRef.current?.registrationComplete) return;
+      if (!uid || !profileRef.current?.registrationComplete || isPrepaidLockedRef.current) return;
       if (!Number.isFinite(detected.amount) || detected.amount <= 0) return;
 
       const cleanRef = (detected.referenceId || `AUTO${detected.timestamp || Date.now()}`)
@@ -381,9 +540,10 @@ function ConsoleApp() {
   );
 
   useEffect(() => {
-    if (!uid || !profile?.registrationComplete) return;
+    if (!uid || !profile?.registrationComplete || isPrepaidLocked) return;
 
     const drain = async () => {
+      if (isPrepaidLockedRef.current) return;
       const pending = await drainPendingNativePayments();
       for (const item of pending) {
         await ingestNativePayment(item);
@@ -396,7 +556,7 @@ function ConsoleApp() {
     });
     const removeFallbackListener = addNativeSpeechFallbackListener((item) => {
       const currentProfile = profileRef.current;
-      if (!currentProfile || !speakerEnabledRef.current) return;
+      if (!currentProfile || !speakerEnabledRef.current || isPrepaidLockedRef.current) return;
       if (!Number.isFinite(item.amount) || item.amount <= 0) return;
       voiceEngine.enqueue(
         {
@@ -423,7 +583,7 @@ function ConsoleApp() {
       removeFallbackListener();
       document.removeEventListener('visibilitychange', onResume);
     };
-  }, [uid, profile?.registrationComplete, ingestNativePayment, buildVoicePrefs]);
+  }, [uid, profile?.registrationComplete, isPrepaidLocked, ingestNativePayment, buildVoicePrefs]);
 
   // Handle Google Sign-In callback returning from Chrome Custom Tab into the Android APK
   const completeNativeAuthCallback = useCallback(
@@ -550,13 +710,11 @@ function ConsoleApp() {
     language: VoiceLanguageCode;
   }) => {
     if (!uid) return;
-    await updateMerchantProfile(uid, {
+    await completeNewSellerRegistration(uid, {
       shopName: data.shopName,
       mobileNumber: data.mobileNumber,
       upiId: data.upiId,
       language: data.language,
-      currency: 'INR',
-      registrationComplete: true,
     });
   };
 
@@ -678,6 +836,24 @@ function ConsoleApp() {
     return result;
   }, [handleTestAlert]);
 
+  const handleSubmitRechargeRequest = async (input: {
+    planCode: PrepaidPlanCode;
+    planDays: number;
+    amount: number;
+    utrReference: string;
+  }) => {
+    if (!uid || !profile) return;
+    await submitRechargeRequest(uid, {
+      sellerEmail: user?.email || profile.sellerEmail || '',
+      shopName: profile.shopName,
+      mobileNumber: profile.mobileNumber,
+      planCode: input.planCode,
+      planDays: input.planDays,
+      amount: input.amount,
+      utrReference: input.utrReference,
+    });
+  };
+
   if (!authReady) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
@@ -699,7 +875,7 @@ function ConsoleApp() {
     );
   }
 
-  if (!profile) {
+  if (!profile || !configLoaded) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <p className="text-sm font-medium text-slate-500">Loading your UPI account...</p>
@@ -724,7 +900,50 @@ function ConsoleApp() {
     );
   }
 
-  const currentNavMeta = NAV_ITEMS.find((item) => item.id === activeNav) || NAV_ITEMS[0];
+  if (isPrepaidLocked) {
+    return (
+      <>
+        <PrepaidRechargeView
+          mode="locked"
+          profile={profile}
+          userEmail={user.email}
+          config={subscriptionConfig}
+          myRequests={myRechargeRequests}
+          onSubmitRequest={handleSubmitRechargeRequest}
+          onSignOut={handleSignOut}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  if (showRenewScreen && canRechargeNow) {
+    return (
+      <>
+        <PrepaidRechargeView
+          mode="renew"
+          profile={profile}
+          userEmail={user.email}
+          config={subscriptionConfig}
+          myRequests={myRechargeRequests}
+          onSubmitRequest={handleSubmitRechargeRequest}
+          onSignOut={handleSignOut}
+          onCloseRenew={() => setShowRenewScreen(false)}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  const navItems = isOwner
+    ? [
+        ...BASE_NAV_ITEMS,
+        { id: 'owner' as NavSection, label: 'Owner Panel', mobileLabel: 'Owner', icon: ShieldCheck },
+      ]
+    : BASE_NAV_ITEMS;
+
+  const resolvedNav: NavSection = activeNav === 'owner' && !isOwner ? 'counter' : activeNav;
+  const currentNavMeta = navItems.find((item) => item.id === resolvedNav) || navItems[0];
 
   return (
     <div className="min-h-screen bg-slate-50 flex">
@@ -743,9 +962,9 @@ function ConsoleApp() {
         </div>
 
         <nav className="flex-1 px-3 py-5 space-y-1" aria-label="Primary navigation">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon;
-            const active = activeNav === item.id;
+            const active = resolvedNav === item.id;
             return (
               <button
                 key={item.id}
@@ -772,6 +991,28 @@ function ConsoleApp() {
             <p className="font-mono text-xs text-slate-500 truncate mt-0.5">
               {profile.upiId}
             </p>
+            {!isOwner && subscriptionConfig.prepaidEnabled && isValidityActive && (
+              canRechargeNow ? (
+                <button
+                  type="button"
+                  onClick={() => setShowRenewScreen(true)}
+                  className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-700 hover:text-amber-800 cursor-pointer"
+                >
+                  <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {remainingValidityDays}d left · Recharge now
+                  </span>
+                </button>
+              ) : (
+                <p className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
+                  <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {onFreeTrial ? 'Trial · ' : ''}
+                    {remainingValidityDays}d left (till {formatValidityDate(profile.subscriptionValidUntilMs)})
+                  </span>
+                </p>
+              )
+            )}
           </div>
           <button
             type="button"
@@ -807,7 +1048,48 @@ function ConsoleApp() {
               {currentNavMeta.label}
             </h1>
           </div>
+          {!isOwner && subscriptionConfig.prepaidEnabled && isValidityActive && (
+            canRechargeNow ? (
+              <button
+                type="button"
+                onClick={() => setShowRenewScreen(true)}
+                className="text-xs font-semibold text-amber-700 hover:text-amber-800 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {remainingValidityDays}d left · Recharge
+              </button>
+            ) : (
+              <span className="text-xs font-medium text-emerald-700 whitespace-nowrap shrink-0">
+                {onFreeTrial ? `Trial · ${remainingValidityDays}d left` : `${remainingValidityDays}d left`}
+              </span>
+            )
+          )}
         </header>
+
+        {isInReminderWindow && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 lg:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                {onFreeTrial ? 'Your 15-day free trial' : 'Prepaid validity'}{' '}
+                {remainingValidityDays <= 1 ? (
+                  <strong>expires today</strong>
+                ) : (
+                  <>
+                    expires in <strong>{remainingValidityDays} days</strong>
+                  </>
+                )}{' '}
+                ({formatValidityDate(profile.subscriptionValidUntilMs)}).
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowRenewScreen(true)}
+              className="px-3 py-1 font-semibold text-amber-950 bg-amber-200/80 hover:bg-amber-200 rounded-md cursor-pointer whitespace-nowrap"
+            >
+              Recharge Now
+            </button>
+          </div>
+        )}
 
         {mutedArrivalBanner && !speakerEnabled && (
           <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 lg:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
@@ -849,7 +1131,7 @@ function ConsoleApp() {
         )}
 
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 lg:py-8">
-          {activeNav === 'counter' ? (
+          {resolvedNav === 'counter' ? (
             <SoundboxView
               profile={profile}
               payments={payments}
@@ -871,7 +1153,7 @@ function ConsoleApp() {
               onStopAudio={() => voiceEngine.stop()}
               onOpenTransactions={() => setActiveNav('transactions')}
             />
-          ) : activeNav === 'transactions' ? (
+          ) : resolvedNav === 'transactions' ? (
             <TransactionsView
               profile={profile}
               payments={payments}
@@ -882,6 +1164,11 @@ function ConsoleApp() {
               onDeletePayment={handleDeletePayment}
               onGoToSoundbox={() => setActiveNav('counter')}
             />
+          ) : resolvedNav === 'owner' && isOwner ? (
+            <OwnerAdminView
+              ownerEmail={user.email || ''}
+              config={subscriptionConfig}
+            />
           ) : (
             <div className="space-y-6">
               <SettingsView
@@ -889,6 +1176,9 @@ function ConsoleApp() {
                 preferredVoiceURI={preferredVoiceURI}
                 onChangePreferredVoiceURI={handleChangeVoiceURI}
                 onSaveProfile={handleSaveProfile}
+                isOwner={isOwner}
+                subscriptionConfig={subscriptionConfig}
+                onOpenRecharge={() => setShowRenewScreen(true)}
               />
               <div className="max-w-4xl lg:hidden pt-2">
                 <button
@@ -910,10 +1200,12 @@ function ConsoleApp() {
         aria-label="Mobile bottom navigation"
         className="fixed bottom-0 left-0 right-0 z-30 lg:hidden bg-white/95 backdrop-blur-md border-t border-slate-200 pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="grid grid-cols-3 h-14 max-w-lg mx-auto">
-          {NAV_ITEMS.map((item) => {
+        <div
+          className={`grid ${isOwner ? 'grid-cols-4' : 'grid-cols-3'} h-14 max-w-lg mx-auto`}
+        >
+          {navItems.map((item) => {
             const Icon = item.icon;
-            const active = activeNav === item.id;
+            const active = resolvedNav === item.id;
             return (
               <button
                 key={item.id}
@@ -930,6 +1222,18 @@ function ConsoleApp() {
           })}
         </div>
       </nav>
+
+      {showExpiryPopup && isInReminderWindow && (
+        <ValidityExpiryModal
+          profile={profile}
+          config={subscriptionConfig}
+          onRechargeNow={() => {
+            setShowExpiryPopup(false);
+            setShowRenewScreen(true);
+          }}
+          onDismiss={() => setShowExpiryPopup(false)}
+        />
+      )}
 
       <OfflineIndicator />
     </div>

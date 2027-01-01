@@ -34,6 +34,8 @@ export interface NativeAlertConfig {
   announceMethod?: boolean;
   allowUpiApps?: boolean;
   allowBankSms?: boolean;
+  prepaidEnforced?: boolean;
+  validUntilMs?: number;
 }
 
 export interface NativeAuthCallbackPayload {
@@ -86,6 +88,10 @@ interface PaymentAlertCapacitorPlugin {
     status?: string;
   }>;
   stopSpeaking?: () => Promise<void>;
+  showValidityNotification?: (options: { title: string; body: string }) => Promise<{
+    shown: boolean;
+    requestedPermission?: boolean;
+  }>;
   addListener?: (
     eventName: 'paymentDetected' | 'paymentSpeechFallback' | 'googleAuthCallback',
     callback: (payload: never) => void
@@ -375,4 +381,43 @@ export async function pickSimPhoneNumber(): Promise<{
     throw new Error('SIM number picker is only available inside the Android app.');
   }
   return plugin.pickSimPhoneNumber();
+}
+
+/**
+ * Posts a device app notification on Android (via native NotificationChannel) or
+ * browser Notification API on Web/PWA when the seller is within 3 days of validity expiry.
+ */
+export async function showAppValidityNotification(
+  title: string,
+  body: string
+): Promise<boolean> {
+  const plugin = getPlugin();
+  if (plugin?.showValidityNotification) {
+    try {
+      const res = await plugin.showValidityNotification({ title, body });
+      return Boolean(res?.shown);
+    } catch {
+      return false;
+    }
+  }
+
+  if (typeof window !== 'undefined' && 'Notification' in window) {
+    try {
+      let permission = Notification.permission;
+      if (permission === 'default') {
+        permission = await Notification.requestPermission();
+      }
+      if (permission === 'granted') {
+        new Notification(title, {
+          body,
+          icon: '/biap-logo.png',
+          tag: 'biapsound-validity-reminder',
+        });
+        return true;
+      }
+    } catch {
+      // Ignore Notification API restrictions inside iframes
+    }
+  }
+  return false;
 }

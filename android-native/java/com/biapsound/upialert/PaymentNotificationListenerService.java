@@ -1,10 +1,16 @@
 package com.biapsound.upialert;
 
+import android.Manifest;
 import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Person;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.media.AudioManager;
 import android.media.ToneGenerator;
 import android.os.Build;
@@ -15,7 +21,12 @@ import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.speech.tts.TextToSpeech;
 
+import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
+
 import java.text.DecimalFormat;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Locale;
 
 /**
@@ -37,6 +48,13 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     public static final String KEY_ALLOW_UPI_APPS = "allowUpiApps";
     public static final String KEY_ALLOW_BANK_SMS = "allowBankSms";
     public static final String KEY_PENDING_PAYMENTS = "pendingPayments";
+    public static final String KEY_PREPAID_ENFORCED = "prepaidEnforced";
+    public static final String KEY_VALID_UNTIL_MS = "validUntilMs";
+    public static final String KEY_LAST_EXPIRY_NOTIF_DAY = "lastExpiryNotifDay";
+
+    public static final String VALIDITY_CHANNEL_ID = "biapsound_validity_alerts";
+    private static final int VALIDITY_NOTIFICATION_ID = 4109;
+    private static final long EXPIRY_REMINDER_WINDOW_MS = 3L * 86_400_000L;
 
     private static final long NOTIFICATION_SPEECH_DELAY_MS = 450L;
 
@@ -113,6 +131,86 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         }
     }
 
+    public static boolean isValidityActiveLocally(SharedPreferences prefs) {
+        if (prefs == null) return false;
+        if (!prefs.getBoolean(KEY_ENABLED, true)) return false;
+        boolean prepaidEnforced = prefs.getBoolean(KEY_PREPAID_ENFORCED, false);
+        if (!prepaidEnforced) return true;
+        long validUntilMs = prefs.getLong(KEY_VALID_UNTIL_MS, 0L);
+        return validUntilMs > System.currentTimeMillis();
+    }
+
+    public static boolean postValidityReminderNotification(Context context, String title, String message) {
+        if (context == null) return false;
+        if (Build.VERSION.SDK_INT >= 33) {
+            int perm = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS);
+            if (perm != PackageManager.PERMISSION_GRANTED) {
+                return false;
+            }
+        }
+
+        NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return false;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                VALIDITY_CHANNEL_ID,
+                "Validity & Recharge Reminders",
+                NotificationManager.IMPORTANCE_HIGH
+            );
+            channel.setDescription("Reminders 3 days before your BiAp Sound trial or prepaid validity expires.");
+            nm.createNotificationChannel(channel);
+        }
+
+        Intent launchIntent = new Intent(context, MainActivity.class);
+        launchIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent contentIntent = PendingIntent.getActivity(context, 4109, launchIntent, flags);
+
+        int iconRes = context.getApplicationInfo().icon;
+        if (iconRes == 0) {
+            iconRes = android.R.drawable.ic_dialog_info;
+        }
+
+        Notification notif = new NotificationCompat.Builder(context, VALIDITY_CHANNEL_ID)
+            .setSmallIcon(iconRes)
+            .setContentTitle(title != null && !title.isEmpty() ? title : "BiAp Sound Validity Reminder")
+            .setContentText(message != null ? message : "Your BiAp Sound validity is expiring soon. Open app to recharge.")
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(message))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(contentIntent)
+            .build();
+
+        nm.notify(VALIDITY_NOTIFICATION_ID, notif);
+        return true;
+    }
+
+    public static void maybePostBackgroundExpiryReminder(Context context, SharedPreferences prefs) {
+        if (context == null || prefs == null) return;
+        if (!prefs.getBoolean(KEY_PREPAID_ENFORCED, false)) return;
+        long validUntilMs = prefs.getLong(KEY_VALID_UNTIL_MS, 0L);
+        long now = System.currentTimeMillis();
+        long remainingMs = validUntilMs - now;
+        if (remainingMs <= 0L || remainingMs > EXPIRY_REMINDER_WINDOW_MS) return;
+
+        String todayKey = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(now));
+        String lastDay = prefs.getString(KEY_LAST_EXPIRY_NOTIF_DAY, "");
+        if (todayKey.equals(lastDay)) return;
+
+        long daysLeft = (long) Math.ceil(remainingMs / 86_400_000.0d);
+        String title = daysLeft <= 1
+            ? "BiAp Sound expires today"
+            : "BiAp Sound expires in " + daysLeft + " days";
+        String body = "Recharge now to keep instant UPI voice alerts active without interruption.";
+        if (postValidityReminderNotification(context, title, body)) {
+            prefs.edit().putString(KEY_LAST_EXPIRY_NOTIF_DAY, todayKey).apply();
+        }
+    }
+
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         listenerConnected = true;
@@ -128,8 +226,8 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         if (packageName == null || packageName.equals(getPackageName())) return;
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        boolean enabled = prefs.getBoolean(KEY_ENABLED, true);
-        if (!enabled) return;
+        if (!isValidityActiveLocally(prefs)) return;
+        maybePostBackgroundExpiryReminder(getApplicationContext(), prefs);
 
         boolean allowUpiApps = prefs.getBoolean(KEY_ALLOW_UPI_APPS, true);
         boolean allowBankSms = prefs.getBoolean(KEY_ALLOW_BANK_SMS, true);

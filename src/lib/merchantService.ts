@@ -14,10 +14,14 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
+  DAY_MS,
+  FREE_TRIAL_DAYS,
+  FREE_TRIAL_PLAN_LABEL,
   VALIDATION,
   type CreatePaymentInput,
   type MerchantProfile,
   type PaymentRecord,
+  type VoiceLanguageCode,
 } from '../types';
 
 function clamp(val: number, min: number, max: number): number {
@@ -56,8 +60,21 @@ export function normalizeProfile(raw: Partial<MerchantProfile>, uid: string): Me
     mobileNumber.replace(/\D/g, '').length >= 10 &&
     upiId.includes('@');
 
+  const subscriptionStatus =
+    raw.subscriptionStatus === 'active' ||
+    raw.subscriptionStatus === 'inactive' ||
+    raw.subscriptionStatus === 'suspended'
+      ? raw.subscriptionStatus
+      : 'inactive';
+
+  const subscriptionValidUntilMs =
+    typeof raw.subscriptionValidUntilMs === 'number' && Number.isFinite(raw.subscriptionValidUntilMs)
+      ? Math.max(0, raw.subscriptionValidUntilMs)
+      : 0;
+
   return {
     ownerId: raw.ownerId || uid,
+    sellerEmail: typeof raw.sellerEmail === 'string' ? raw.sellerEmail : '',
     shopName: raw.shopName || 'My Shop',
     mobileNumber,
     upiId,
@@ -70,6 +87,10 @@ export function normalizeProfile(raw: Partial<MerchantProfile>, uid: string): Me
     announcePayer: typeof raw.announcePayer === 'boolean' ? raw.announcePayer : true,
     announceMethod: typeof raw.announceMethod === 'boolean' ? raw.announceMethod : true,
     minAlertAmount: typeof raw.minAlertAmount === 'number' ? raw.minAlertAmount : 0,
+    subscriptionStatus,
+    subscriptionValidUntilMs,
+    subscriptionPlanLabel:
+      typeof raw.subscriptionPlanLabel === 'string' ? raw.subscriptionPlanLabel : '',
     createdAt: raw.createdAt ?? null,
     updatedAt: raw.updatedAt ?? null,
   };
@@ -77,12 +98,15 @@ export function normalizeProfile(raw: Partial<MerchantProfile>, uid: string): Me
 
 export function createDefaultProfileData(
   uid: string,
-  displayName?: string | null
+  displayName?: string | null,
+  email?: string | null
 ): Omit<MerchantProfile, 'createdAt' | 'updatedAt'> {
   const cleanShop = (displayName?.trim() || 'My Shop').slice(0, VALIDATION.SHOP_NAME_MAX);
+  const cleanEmail = (email?.trim() || '').slice(0, VALIDATION.SELLER_EMAIL_MAX);
 
   return {
     ownerId: uid,
+    sellerEmail: cleanEmail,
     shopName: cleanShop,
     mobileNumber: '',
     upiId: '',
@@ -95,21 +119,34 @@ export function createDefaultProfileData(
     announcePayer: true,
     announceMethod: true,
     minAlertAmount: 0,
+    subscriptionStatus: 'inactive',
+    subscriptionValidUntilMs: 0,
+    subscriptionPlanLabel: '',
   };
 }
 
 export async function ensureMerchantProfile(
   uid: string,
-  displayName?: string | null
+  displayName?: string | null,
+  email?: string | null
 ): Promise<MerchantProfile> {
   const path = `merchants/${uid}`;
   const ref = doc(db, 'merchants', uid);
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      return normalizeProfile(snap.data() as Partial<MerchantProfile>, uid);
+      const normalized = normalizeProfile(snap.data() as Partial<MerchantProfile>, uid);
+      const cleanEmail = (email?.trim() || '').slice(0, VALIDATION.SELLER_EMAIL_MAX);
+      if (cleanEmail && !normalized.sellerEmail) {
+        await updateDoc(ref, {
+          sellerEmail: cleanEmail,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        return { ...normalized, sellerEmail: cleanEmail };
+      }
+      return normalized;
     }
-    const defaults = createDefaultProfileData(uid, displayName);
+    const defaults = createDefaultProfileData(uid, displayName, email);
     await setDoc(ref, {
       ...defaults,
       createdAt: serverTimestamp(),
@@ -128,6 +165,7 @@ export async function ensureMerchantProfile(
 export type MerchantProfileUpdate = Partial<
   Pick<
     MerchantProfile,
+    | 'sellerEmail'
     | 'shopName'
     | 'mobileNumber'
     | 'upiId'
@@ -153,6 +191,10 @@ export async function updateMerchantProfile(
   const sanitized: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
+
+  if (typeof updates.sellerEmail === 'string') {
+    sanitized.sellerEmail = updates.sellerEmail.trim().slice(0, VALIDATION.SELLER_EMAIL_MAX);
+  }
 
   if (typeof updates.shopName === 'string') {
     const trimmed = updates.shopName.trim().slice(0, VALIDATION.SHOP_NAME_MAX);
@@ -201,6 +243,73 @@ export async function updateMerchantProfile(
 
   try {
     await updateDoc(ref, sanitized);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function completeNewSellerRegistration(
+  uid: string,
+  data: {
+    shopName: string;
+    mobileNumber: string;
+    upiId: string;
+    language: VoiceLanguageCode;
+  }
+): Promise<{ trialGranted: boolean; validUntilMs: number }> {
+  const path = `merchants/${uid}`;
+  const ref = doc(db, 'merchants', uid);
+
+  const trimmedShop = data.shopName.trim().slice(0, VALIDATION.SHOP_NAME_MAX);
+  if (trimmedShop.length < VALIDATION.SHOP_NAME_MIN) {
+    throw new Error('Shop name cannot be empty.');
+  }
+
+  const normalizedMobile = normalizeMobileNumber(data.mobileNumber).slice(0, VALIDATION.MOBILE_MAX);
+  if (!normalizedMobile || !VALIDATION.MOBILE_REGEX.test(normalizedMobile)) {
+    throw new Error('Enter a valid 10 to 15 digit mobile number.');
+  }
+
+  const trimmedUpi = data.upiId.trim().slice(0, VALIDATION.UPI_ID_MAX);
+  if (!trimmedUpi || !VALIDATION.UPI_ID_REGEX.test(trimmedUpi)) {
+    throw new Error('Enter a valid UPI ID such as shopname@okaxis or 9876543210@ybl.');
+  }
+
+  try {
+    const snap = await getDoc(ref);
+    const existing = snap.exists()
+      ? normalizeProfile(snap.data() as Partial<MerchantProfile>, uid)
+      : null;
+
+    const eligibleForFreeTrial =
+      Boolean(existing) &&
+      existing!.registrationComplete === false &&
+      existing!.subscriptionStatus === 'inactive' &&
+      existing!.subscriptionValidUntilMs === 0;
+
+    const payload: Record<string, unknown> = {
+      shopName: trimmedShop,
+      mobileNumber: normalizedMobile,
+      upiId: trimmedUpi,
+      language: data.language,
+      currency: 'INR',
+      registrationComplete: true,
+      updatedAt: serverTimestamp(),
+    };
+
+    let trialValidUntilMs = existing?.subscriptionValidUntilMs ?? 0;
+    if (eligibleForFreeTrial) {
+      trialValidUntilMs = Date.now() + FREE_TRIAL_DAYS * DAY_MS;
+      payload.subscriptionStatus = 'active';
+      payload.subscriptionValidUntilMs = trialValidUntilMs;
+      payload.subscriptionPlanLabel = FREE_TRIAL_PLAN_LABEL;
+    }
+
+    await updateDoc(ref, payload);
+    return {
+      trialGranted: eligibleForFreeTrial,
+      validUntilMs: trialValidUntilMs,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

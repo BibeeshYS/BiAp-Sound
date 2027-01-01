@@ -1,5 +1,11 @@
 import type { Timestamp } from 'firebase/firestore';
 
+export const OWNER_ADMIN_EMAIL = 'bibeeshys@gmail.com';
+export const FREE_TRIAL_DAYS = 15;
+export const FREE_TRIAL_PLAN_LABEL = '15 Days Free Trial';
+export const EXPIRY_REMINDER_DAYS = 3;
+export const DAY_MS = 86_400_000;
+
 export type CurrencyCode = 'INR' | 'USD' | 'GBP' | 'EUR';
 
 export type VoiceLanguageCode =
@@ -19,10 +25,17 @@ export type PaymentMethod = 'upi' | 'card';
 
 export type PaymentStatus = 'received' | 'refunded';
 
-export type NavSection = 'counter' | 'transactions' | 'settings';
+export type SubscriptionStatus = 'active' | 'inactive' | 'suspended';
+
+export type PrepaidPlanCode = 'plan_30' | 'plan_90';
+
+export type RechargeRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export type NavSection = 'counter' | 'transactions' | 'settings' | 'owner';
 
 export interface MerchantProfile {
   ownerId: string;
+  sellerEmail: string;
   shopName: string;
   mobileNumber: string;
   upiId: string;
@@ -35,6 +48,52 @@ export interface MerchantProfile {
   announcePayer: boolean;
   announceMethod: boolean;
   minAlertAmount: number;
+  subscriptionStatus: SubscriptionStatus;
+  subscriptionValidUntilMs: number;
+  subscriptionPlanLabel: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface SubscriptionConfig {
+  prepaidEnabled: boolean;
+  upiPaymentEnabled: boolean;
+  billingUpiId: string;
+  billingPayeeName: string;
+  billingNote: string;
+  plan30Days: number;
+  plan30Price: number;
+  plan90Days: number;
+  plan90Price: number;
+  updatedAt?: Timestamp | null;
+}
+
+export const DEFAULT_SUBSCRIPTION_CONFIG: Omit<SubscriptionConfig, 'updatedAt'> = {
+  prepaidEnabled: true,
+  upiPaymentEnabled: false,
+  billingUpiId: '',
+  billingPayeeName: 'BiAp Sound Prepaid',
+  billingNote: 'Pay via UPI and submit your 12-digit UTR reference to activate your validity.',
+  plan30Days: 30,
+  plan30Price: 99,
+  plan90Days: 90,
+  plan90Price: 249,
+};
+
+export interface RechargeRequest {
+  id: string;
+  sellerId: string;
+  sellerEmail: string;
+  shopName: string;
+  mobileNumber: string;
+  planCode: PrepaidPlanCode;
+  planDays: number;
+  amount: number;
+  paymentMethod: 'upi';
+  utrReference: string;
+  status: RechargeRequestStatus;
+  adminNote: string;
+  reviewedBy: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -72,6 +131,7 @@ export interface CreatePaymentInput {
 export const VALIDATION = {
   SHOP_NAME_MIN: 1,
   SHOP_NAME_MAX: 80,
+  SELLER_EMAIL_MAX: 120,
   MOBILE_MAX: 20,
   MOBILE_REGEX: /^(\+?[0-9]{10,15})?$/,
   UPI_ID_MAX: 100,
@@ -83,8 +143,12 @@ export const VALIDATION = {
   REFERENCE_ID_MIN: 4,
   REFERENCE_ID_MAX: 40,
   REFERENCE_ID_REGEX: /^[a-zA-Z0-9_-]+$/,
+  UTR_OPTIONAL_REGEX: /^[a-zA-Z0-9_-]*$/,
   NOTE_MAX: 140,
+  BILLING_NOTE_MAX: 200,
+  PLAN_LABEL_MAX: 60,
   AMOUNT_MAX: 10000000,
+  PLAN_PRICE_MAX: 100000,
   MIN_ALERT_MAX: 1000000,
   VOICE_RATE_MIN: 0.6,
   VOICE_RATE_MAX: 1.5,
@@ -114,6 +178,68 @@ export const VOICE_LANGUAGES: { code: VoiceLanguageCode; label: string; nativeLa
 
 export const UPI_PROVIDERS = ['Google Pay', 'PhonePe', 'Paytm', 'BHIM UPI', 'Amazon Pay', 'CRED UPI'] as const;
 export const CARD_PROVIDERS = ['Visa Contactless', 'Mastercard Tap', 'RuPay Card', 'Amex Chip', 'Visa Chip'] as const;
+
+export function isOwnerEmail(email?: string | null): boolean {
+  return Boolean(email && email.trim().toLowerCase() === OWNER_ADMIN_EMAIL.toLowerCase());
+}
+
+export function hasActiveValidity(
+  profile: MerchantProfile | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!profile) return false;
+  return (
+    profile.subscriptionStatus === 'active' &&
+    typeof profile.subscriptionValidUntilMs === 'number' &&
+    profile.subscriptionValidUntilMs > nowMs
+  );
+}
+
+export function getRemainingValidityDays(
+  validUntilMs: number,
+  nowMs: number = Date.now()
+): number {
+  if (!Number.isFinite(validUntilMs) || validUntilMs <= nowMs) return 0;
+  return Math.ceil((validUntilMs - nowMs) / DAY_MS);
+}
+
+/** True when validity is active AND within 3 days of expiring (3, 2, or 1 day left). */
+export function isInExpiryReminderWindow(
+  profile: MerchantProfile | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!profile || !hasActiveValidity(profile, nowMs)) return false;
+  const remainingMs = profile.subscriptionValidUntilMs - nowMs;
+  return remainingMs > 0 && remainingMs <= EXPIRY_REMINDER_DAYS * DAY_MS;
+}
+
+/** Sellers can recharge/pay ONLY when expired/inactive OR within 3 days prior to expiry. */
+export function canSellerRecharge(
+  profile: MerchantProfile | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!profile) return false;
+  if (!hasActiveValidity(profile, nowMs)) return true;
+  return isInExpiryReminderWindow(profile, nowMs);
+}
+
+export function getRechargeWindowOpenMs(validUntilMs: number): number {
+  if (!Number.isFinite(validUntilMs) || validUntilMs <= 0) return 0;
+  return Math.max(0, validUntilMs - EXPIRY_REMINDER_DAYS * DAY_MS);
+}
+
+export function isFreeTrialPlan(profile: MerchantProfile | null | undefined): boolean {
+  return Boolean(profile?.subscriptionPlanLabel?.toLowerCase().includes('trial'));
+}
+
+export function formatValidityDate(validUntilMs: number): string {
+  if (!Number.isFinite(validUntilMs) || validUntilMs <= 0) return 'Not active';
+  return new Intl.DateTimeFormat('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  }).format(new Date(validUntilMs));
+}
 
 export function formatMoney(amount: number, currency: CurrencyCode = 'INR'): string {
   const meta = CURRENCY_META[currency] || CURRENCY_META.INR;

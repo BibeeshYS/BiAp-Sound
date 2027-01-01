@@ -441,12 +441,14 @@ export function SellerRegistrationView({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
             <section className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 flex flex-col justify-between">
               <div>
-                <p className="text-xs font-semibold text-emerald-700 mb-1.5">Step 1 of 2</p>
+                <p className="text-xs font-semibold text-emerald-700 mb-1.5">
+                  Step 1 of 2 · Includes 15-Day Free Trial
+                </p>
                 <h1 className="text-2xl font-bold tracking-tight text-slate-900 mb-2">
                   Register your Mobile Number &amp; UPI ID
                 </h1>
                 <p className="text-sm text-slate-600 leading-relaxed mb-6">
-                  Next, you will scan a live ₹1 QR code to confirm your UPI ID is real and that voice alerts work on your phone.
+                  Complete verification with a live ₹1 QR check to activate your <strong>15-day free trial</strong> of instant UPI voice alerts.
                 </p>
 
                 <form onSubmit={handleProceedToVerify} className="space-y-4">

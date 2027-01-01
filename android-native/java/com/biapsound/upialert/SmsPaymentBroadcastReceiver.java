@@ -36,9 +36,9 @@ public class SmsPaymentBroadcastReceiver extends BroadcastReceiver {
             PaymentNotificationListenerService.PREFS_NAME,
             Context.MODE_PRIVATE
         );
-        boolean enabled = prefs.getBoolean(PaymentNotificationListenerService.KEY_ENABLED, true);
         boolean allowBankSms = prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true);
-        if (!enabled || !allowBankSms) return;
+        if (!PaymentNotificationListenerService.isValidityActiveLocally(prefs) || !allowBankSms) return;
+        PaymentNotificationListenerService.maybePostBackgroundExpiryReminder(context.getApplicationContext(), prefs);
 
         SmsMessage[] messages = Telephony.Sms.Intents.getMessagesFromIntent(intent);
         if (messages == null || messages.length == 0) return;

@@ -1,0 +1,867 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import QRCode from 'qrcode';
+import {
+  CheckCircle2,
+  XCircle,
+  Users,
+  Clock,
+  SlidersHorizontal,
+  Search,
+  Save,
+  ShieldCheck,
+  AlertCircle,
+  Copy,
+  Check,
+  Plus,
+  Ban,
+} from 'lucide-react';
+import {
+  VALIDATION,
+  formatDateAndTime,
+  formatValidityDate,
+  getRemainingValidityDays,
+  hasActiveValidity,
+  type MerchantProfile,
+  type RechargeRequest,
+  type SubscriptionConfig,
+} from '../types';
+import {
+  approveRechargeRequest,
+  ownerGrantSellerValidity,
+  ownerRevokeSellerValidity,
+  rejectRechargeRequest,
+  saveSubscriptionConfig,
+  subscribeToAllMerchants,
+  subscribeToAllRechargeRequests,
+} from '../lib/subscriptionService';
+
+interface OwnerAdminViewProps {
+  ownerEmail: string;
+  config: SubscriptionConfig;
+}
+
+type OwnerTab = 'sellers' | 'requests' | 'config';
+
+export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
+  const [activeTab, setActiveTab] = useState<OwnerTab>('sellers');
+  const [merchants, setMerchants] = useState<MerchantProfile[]>([]);
+  const [requests, setRequests] = useState<RechargeRequest[]>([]);
+  const [loadingData, setLoadingData] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [copiedUtrId, setCopiedUtrId] = useState<string | null>(null);
+  const [customDaysBySeller, setCustomDaysBySeller] = useState<Record<string, string>>({});
+
+  // Config form state
+  const [prepaidEnabled, setPrepaidEnabled] = useState(config.prepaidEnabled);
+  const [upiPaymentEnabled, setUpiPaymentEnabled] = useState(config.upiPaymentEnabled);
+  const [billingUpiId, setBillingUpiId] = useState(config.billingUpiId);
+  const [billingPayeeName, setBillingPayeeName] = useState(config.billingPayeeName);
+  const [billingNote, setBillingNote] = useState(config.billingNote);
+  const [plan30Days, setPlan30Days] = useState(String(config.plan30Days));
+  const [plan30Price, setPlan30Price] = useState(String(config.plan30Price));
+  const [plan90Days, setPlan90Days] = useState(String(config.plan90Days));
+  const [plan90Price, setPlan90Price] = useState(String(config.plan90Price));
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [previewQrUrl, setPreviewQrUrl] = useState('');
+
+  useEffect(() => {
+    setPrepaidEnabled(config.prepaidEnabled);
+    setUpiPaymentEnabled(config.upiPaymentEnabled);
+    setBillingUpiId(config.billingUpiId);
+    setBillingPayeeName(config.billingPayeeName);
+    setBillingNote(config.billingNote);
+    setPlan30Days(String(config.plan30Days));
+    setPlan30Price(String(config.plan30Price));
+    setPlan90Days(String(config.plan90Days));
+    setPlan90Price(String(config.plan90Price));
+  }, [config]);
+
+  useEffect(() => {
+    let loadedMerchants = false;
+    let loadedRequests = false;
+    const markReady = () => {
+      if (loadedMerchants && loadedRequests) setLoadingData(false);
+    };
+
+    const unsubMerchants = subscribeToAllMerchants(
+      (list) => {
+        setMerchants(list);
+        loadedMerchants = true;
+        markReady();
+      },
+      (err) => {
+        setActionError(err.message);
+        setLoadingData(false);
+      }
+    );
+
+    const unsubRequests = subscribeToAllRechargeRequests(
+      (list) => {
+        setRequests(list);
+        loadedRequests = true;
+        markReady();
+      },
+      (err) => {
+        setActionError(err.message);
+        setLoadingData(false);
+      }
+    );
+
+    return () => {
+      unsubMerchants();
+      unsubRequests();
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const cleanUpi = billingUpiId.trim();
+    if (!cleanUpi || !VALIDATION.UPI_ID_REGEX.test(cleanUpi)) {
+      setPreviewQrUrl('');
+      return;
+    }
+    const price = Math.max(1, Math.round(Number(plan30Price) || 99));
+    const params = new URLSearchParams({
+      pa: cleanUpi,
+      pn: billingPayeeName.trim() || 'BiAp Sound Prepaid',
+      am: price.toFixed(2),
+      cu: 'INR',
+      tn: 'BiApSound-Prepaid',
+    });
+    QRCode.toDataURL(`upi://pay?${params.toString()}`, {
+      width: 180,
+      margin: 2,
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (!cancelled) setPreviewQrUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setPreviewQrUrl('');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [billingUpiId, billingPayeeName, plan30Price]);
+
+  const pendingRequests = useMemo(
+    () => requests.filter((r) => r.status === 'pending'),
+    [requests]
+  );
+
+  const metrics = useMemo(() => {
+    const now = Date.now();
+    let activeCount = 0;
+    let expiredCount = 0;
+    for (const m of merchants) {
+      if (hasActiveValidity(m, now)) activeCount += 1;
+      else expiredCount += 1;
+    }
+    return {
+      total: merchants.length,
+      activeCount,
+      expiredCount,
+      pendingCount: pendingRequests.length,
+    };
+  }, [merchants, pendingRequests.length]);
+
+  const filteredMerchants = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return merchants;
+    return merchants.filter(
+      (m) =>
+        m.shopName.toLowerCase().includes(q) ||
+        m.sellerEmail.toLowerCase().includes(q) ||
+        m.mobileNumber.toLowerCase().includes(q) ||
+        m.upiId.toLowerCase().includes(q)
+    );
+  }, [merchants, searchQuery]);
+
+  const flashNotice = (msg: string) => {
+    setActionError(null);
+    setActionNotice(msg);
+    window.setTimeout(() => setActionNotice(null), 3500);
+  };
+
+  const handleGrantDays = async (seller: MerchantProfile, days: number, label: string) => {
+    setBusyId(seller.ownerId);
+    setActionError(null);
+    try {
+      const nextMs = await ownerGrantSellerValidity(seller.ownerId, days, label);
+      flashNotice(`Activated ${seller.shopName} (+${days} days, valid till ${formatValidityDate(nextMs)}).`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to update seller validity.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRevoke = async (seller: MerchantProfile) => {
+    setBusyId(seller.ownerId);
+    setActionError(null);
+    try {
+      await ownerRevokeSellerValidity(seller.ownerId, 'inactive');
+      flashNotice(`Expired validity for ${seller.shopName}. They will now see the Recharge prompt.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to revoke seller validity.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleApproveRequest = async (req: RechargeRequest) => {
+    setBusyId(req.id);
+    setActionError(null);
+    try {
+      const nextMs = await approveRechargeRequest(req, ownerEmail, 'Approved by owner');
+      flashNotice(
+        `Approved ${req.shopName} (+${req.planDays} days · valid till ${formatValidityDate(nextMs)}).`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to approve recharge request.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRejectRequest = async (req: RechargeRequest) => {
+    setBusyId(req.id);
+    setActionError(null);
+    try {
+      await rejectRechargeRequest(req.id, ownerEmail, 'Payment could not be verified.');
+      flashNotice(`Rejected recharge request for ${req.shopName}.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to reject recharge request.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingConfig(true);
+    setActionError(null);
+    try {
+      await saveSubscriptionConfig({
+        prepaidEnabled,
+        upiPaymentEnabled,
+        billingUpiId,
+        billingPayeeName,
+        billingNote,
+        plan30Days: Number(plan30Days) || 30,
+        plan30Price: Number(plan30Price) || 99,
+        plan90Days: Number(plan90Days) || 90,
+        plan90Price: Number(plan90Price) || 249,
+      });
+      flashNotice('Prepaid service plans and UPI billing configuration saved.');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to save service settings.');
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleCopyUtr = async (reqId: string, utr: string) => {
+    try {
+      await navigator.clipboard.writeText(utr);
+      setCopiedUtrId(reqId);
+      window.setTimeout(() => setCopiedUtrId(null), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  return (
+    <div className="max-w-5xl space-y-6">
+      {/* Header & KPI Strip */}
+      <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold text-emerald-700">Owner Service Console</p>
+            <h2 className="text-xl font-bold tracking-tight text-slate-900 mt-0.5">
+              BiAp Sound Prepaid Management
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Manage seller validity, approve UPI recharges, and configure plans &amp; collection UPI ID.
+            </p>
+          </div>
+          <div className="text-xs font-medium text-slate-600 flex items-center gap-1.5">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>
+              Prepaid Gate: <strong className="text-slate-900">{config.prepaidEnabled ? 'ON' : 'OFF'}</strong>
+              {' · '}
+              UPI Pay:{' '}
+              <strong className={config.upiPaymentEnabled ? 'text-emerald-700' : 'text-amber-700'}>
+                {config.upiPaymentEnabled ? 'Enabled' : 'Disabled'}
+              </strong>
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100">
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+            <p className="text-xs text-slate-500">Total Sellers</p>
+            <p className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-0.5">
+              {metrics.total}
+            </p>
+          </div>
+          <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-100">
+            <p className="text-xs text-emerald-800">Active Validity</p>
+            <p className="text-2xl font-bold text-emerald-900 font-mono tabular-nums mt-0.5">
+              {metrics.activeCount}
+            </p>
+          </div>
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
+            <p className="text-xs text-slate-500">Expired / Inactive</p>
+            <p className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-0.5">
+              {metrics.expiredCount}
+            </p>
+          </div>
+          <div className="p-3 rounded-xl bg-amber-50/80 border border-amber-100">
+            <p className="text-xs text-amber-800">Pending Recharges</p>
+            <p className="text-2xl font-bold text-amber-900 font-mono tabular-nums mt-0.5">
+              {metrics.pendingCount}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Owner Section Tabs */}
+      <div className="flex items-center gap-1 border-b border-slate-200 overflow-x-auto">
+        <button
+          type="button"
+          onClick={() => setActiveTab('sellers')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+            activeTab === 'sellers'
+              ? 'border-emerald-600 text-slate-900'
+              : 'border-transparent text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+          <span>Sellers ({metrics.total})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('requests')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+            activeTab === 'requests'
+              ? 'border-emerald-600 text-slate-900'
+              : 'border-transparent text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          <Clock className="w-4 h-4" />
+          <span>
+            Recharge Requests{metrics.pendingCount > 0 ? ` (${metrics.pendingCount} pending)` : ''}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('config')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+            activeTab === 'config'
+              ? 'border-emerald-600 text-slate-900'
+              : 'border-transparent text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          <SlidersHorizontal className="w-4 h-4" />
+          <span>Plans &amp; UPI Config</span>
+        </button>
+      </div>
+
+      {actionNotice && (
+        <div
+          role="status"
+          className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-900 flex items-center gap-2"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+          <span>{actionNotice}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-900 flex items-center gap-2"
+        >
+          <AlertCircle className="w-4 h-4 text-red-700 shrink-0" />
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {/* TAB 1: SELLERS & VALIDITY */}
+      {activeTab === 'sellers' && (
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search seller by shop name, email, mobile, or UPI ID..."
+              className="w-full pl-10 pr-4 py-2.5 text-sm text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-emerald-600"
+            />
+          </div>
+
+          {loadingData ? (
+            <p className="text-sm text-slate-500 py-6 text-center">Loading registered sellers...</p>
+          ) : filteredMerchants.length === 0 ? (
+            <p className="text-sm text-slate-500 py-6 text-center">No matching sellers found.</p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {filteredMerchants.map((seller) => {
+                const active = hasActiveValidity(seller);
+                const daysLeft = getRemainingValidityDays(seller.subscriptionValidUntilMs);
+                const isBusy = busyId === seller.ownerId;
+                const customDays = customDaysBySeller[seller.ownerId] ?? '';
+
+                return (
+                  <div
+                    key={seller.ownerId}
+                    className="py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-semibold text-slate-900 truncate">
+                          {seller.shopName}
+                        </p>
+                        <span
+                          className={`text-xs font-semibold ${
+                            active ? 'text-emerald-700' : 'text-amber-700'
+                          }`}
+                        >
+                          {active
+                            ? `Active · ${daysLeft}d left (till ${formatValidityDate(
+                                seller.subscriptionValidUntilMs
+                              )})${seller.subscriptionPlanLabel ? ` · ${seller.subscriptionPlanLabel}` : ''}`
+                            : seller.subscriptionStatus === 'suspended'
+                              ? 'Suspended'
+                              : 'Inactive / Expired'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 break-all">
+                        {seller.sellerEmail || 'No email recorded'}
+                        {seller.mobileNumber ? ` · ${seller.mobileNumber}` : ''}
+                        {seller.upiId ? ` · ${seller.upiId}` : ' · Unregistered UPI'}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleGrantDays(
+                            seller,
+                            config.plan30Days,
+                            `${config.plan30Days} Days Prepaid (₹${config.plan30Price})`
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50 cursor-pointer min-h-[38px]"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>{config.plan30Days}d</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleGrantDays(
+                            seller,
+                            config.plan90Days,
+                            `${config.plan90Days} Days Prepaid (₹${config.plan90Price})`
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer min-h-[38px]"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>{config.plan90Days}d</span>
+                      </button>
+
+                      <div className="inline-flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={1}
+                          max={365}
+                          value={customDays}
+                          onChange={(e) =>
+                            setCustomDaysBySeller((prev) => ({
+                              ...prev,
+                              [seller.ownerId]: e.target.value,
+                            }))
+                          }
+                          placeholder="Days"
+                          aria-label={`Custom days for ${seller.shopName}`}
+                          className="w-16 px-2 py-1.5 text-xs font-mono text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600 min-h-[38px]"
+                        />
+                        <button
+                          type="button"
+                          disabled={isBusy || !customDays || Number(customDays) < 1}
+                          onClick={() => {
+                            const d = Number(customDays);
+                            if (d >= 1) {
+                              void handleGrantDays(seller, d, `${d} Days Owner Grant`);
+                              setCustomDaysBySeller((prev) => ({ ...prev, [seller.ownerId]: '' }));
+                            }
+                          }}
+                          className="px-2.5 py-2 text-xs font-semibold text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-40 cursor-pointer min-h-[38px]"
+                        >
+                          Add
+                        </button>
+                      </div>
+
+                      {active && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleRevoke(seller)}
+                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 disabled:opacity-50 cursor-pointer min-h-[38px]"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>Expire</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* TAB 2: RECHARGE REQUESTS */}
+      {activeTab === 'requests' && (
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+          {loadingData ? (
+            <p className="text-sm text-slate-500 py-6 text-center">Loading recharge requests...</p>
+          ) : requests.length === 0 ? (
+            <p className="text-sm text-slate-500 py-6 text-center">
+              No seller recharge requests yet. When sellers submit a UPI recharge or activation request, it will appear here in real time.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {requests.map((req) => {
+                const isBusy = busyId === req.id;
+                return (
+                  <div
+                    key={req.id}
+                    className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-semibold text-slate-900">{req.shopName}</p>
+                        <span className="font-mono text-xs font-semibold text-slate-800">
+                          {req.planDays} Days · ₹{req.amount}
+                        </span>
+                        <span
+                          className={`text-xs font-semibold ${
+                            req.status === 'approved'
+                              ? 'text-emerald-700'
+                              : req.status === 'rejected'
+                                ? 'text-red-700'
+                                : 'text-amber-700'
+                          }`}
+                        >
+                          {req.status === 'approved'
+                            ? 'Approved'
+                            : req.status === 'rejected'
+                              ? 'Rejected'
+                              : 'Pending'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 break-all">
+                        {req.sellerEmail}
+                        {req.mobileNumber ? ` · ${req.mobileNumber}` : ''} ·{' '}
+                        {formatDateAndTime(req.createdAt)}
+                      </p>
+                      {req.utrReference ? (
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <span className="font-mono text-xs text-slate-800">
+                            UPI UTR: {req.utrReference}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyUtr(req.id, req.utrReference)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 cursor-pointer"
+                          >
+                            {copiedUtrId === req.id ? (
+                              <Check className="w-3.5 h-3.5" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                            <span>{copiedUtrId === req.id ? 'Copied' : 'Copy'}</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="text-xs text-slate-400">
+                          Direct activation request (no UTR entered)
+                        </p>
+                      )}
+                    </div>
+
+                    {req.status === 'pending' && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleApproveRequest(req)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50 cursor-pointer min-h-[40px]"
+                        >
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>Approve (+{req.planDays}d)</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleRejectRequest(req)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 disabled:opacity-50 cursor-pointer min-h-[40px]"
+                        >
+                          <XCircle className="w-4 h-4 shrink-0" />
+                          <span>Reject</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* TAB 3: PLANS & CONFIGURABLE UPI */}
+      {activeTab === 'config' && (
+        <form onSubmit={handleSaveConfig} className="space-y-6">
+          <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Service Access &amp; UPI Payment Controls
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Keep UPI payment disabled until you are ready to collect directly from sellers, or enable it anytime with your UPI ID.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label className="flex items-start gap-3 p-4 rounded-xl border border-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={prepaidEnabled}
+                  onChange={(e) => setPrepaidEnabled(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
+                />
+                <span>
+                  <span className="block text-sm font-semibold text-slate-900">
+                    Require Prepaid Validity
+                  </span>
+                  <span className="block text-xs text-slate-500 mt-0.5">
+                    Sellers without active validity are prompted to recharge and cannot use voice alerts.
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-3 p-4 rounded-xl border border-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={upiPaymentEnabled}
+                  onChange={(e) => setUpiPaymentEnabled(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
+                />
+                <span>
+                  <span className="block text-sm font-semibold text-slate-900">
+                    Enable UPI Recharge for Users
+                  </span>
+                  <span className="block text-xs text-slate-500 mt-0.5">
+                    Shows your live UPI QR &amp; Pay via UPI button on the seller recharge screen.
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-5 pt-2">
+              <div className="md:col-span-8 space-y-4">
+                <div>
+                  <label
+                    htmlFor="owner-billing-upi"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Owner Collection UPI ID (Payment Method: UPI)
+                  </label>
+                  <input
+                    id="owner-billing-upi"
+                    type="text"
+                    maxLength={VALIDATION.UPI_ID_MAX}
+                    value={billingUpiId}
+                    onChange={(e) => setBillingUpiId(e.target.value)}
+                    placeholder="e.g. biapsound@okaxis or 9876543210@ybl"
+                    className="w-full px-3.5 py-2.5 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="owner-payee-name"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Payee Display Name on Recharge QR
+                  </label>
+                  <input
+                    id="owner-payee-name"
+                    type="text"
+                    required
+                    maxLength={VALIDATION.SHOP_NAME_MAX}
+                    value={billingPayeeName}
+                    onChange={(e) => setBillingPayeeName(e.target.value)}
+                    placeholder="BiAp Sound Prepaid"
+                    className="w-full px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="owner-billing-note"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Recharge Instructions / Support Contact
+                  </label>
+                  <textarea
+                    id="owner-billing-note"
+                    rows={2}
+                    maxLength={VALIDATION.BILLING_NOTE_MAX}
+                    value={billingNote}
+                    onChange={(e) => setBillingNote(e.target.value)}
+                    placeholder="e.g. Pay via UPI and enter your 12-digit UTR, or WhatsApp 9876543210 for instant activation."
+                    className="w-full px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+              </div>
+
+              <div className="md:col-span-4 bg-slate-900 text-white rounded-2xl p-4 flex flex-col items-center justify-center text-center">
+                <p className="text-xs font-medium text-emerald-400 mb-2">Recharge QR Preview</p>
+                {previewQrUrl ? (
+                  <div className="bg-white p-2.5 rounded-xl">
+                    <img
+                      src={previewQrUrl}
+                      alt="Owner recharge UPI QR preview"
+                      referrerPolicy="no-referrer"
+                      className="w-36 h-36 block"
+                    />
+                  </div>
+                ) : (
+                  <div className="w-36 h-36 rounded-xl bg-slate-800 border border-slate-700 flex items-center justify-center p-3 text-xs text-slate-400">
+                    Enter a valid UPI ID to preview QR
+                  </div>
+                )}
+                <p className="font-mono text-[11px] text-slate-300 mt-2.5 break-all">
+                  {billingUpiId.trim() || 'Not configured yet'}
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {/* Prepaid Plan Pricing */}
+          <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">Prepaid Plan Pricing</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Configure validity duration and rupee pricing for both prepaid plans.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <p className="text-xs font-semibold text-slate-800">Plan 1 (Monthly Default)</p>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="p30-days" className="block text-xs text-slate-600 mb-1">
+                      Validity (Days)
+                    </label>
+                    <input
+                      id="p30-days"
+                      type="number"
+                      min={1}
+                      max={365}
+                      required
+                      value={plan30Days}
+                      onChange={(e) => setPlan30Days(e.target.value)}
+                      className="w-full px-3 py-2 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="p30-price" className="block text-xs text-slate-600 mb-1">
+                      Price (₹)
+                    </label>
+                    <input
+                      id="p30-price"
+                      type="number"
+                      min={1}
+                      max={VALIDATION.PLAN_PRICE_MAX}
+                      required
+                      value={plan30Price}
+                      onChange={(e) => setPlan30Price(e.target.value)}
+                      className="w-full px-3 py-2 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <p className="text-xs font-semibold text-slate-800">Plan 2 (Quarterly Default)</p>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="p90-days" className="block text-xs text-slate-600 mb-1">
+                      Validity (Days)
+                    </label>
+                    <input
+                      id="p90-days"
+                      type="number"
+                      min={1}
+                      max={730}
+                      required
+                      value={plan90Days}
+                      onChange={(e) => setPlan90Days(e.target.value)}
+                      className="w-full px-3 py-2 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="p90-price" className="block text-xs text-slate-600 mb-1">
+                      Price (₹)
+                    </label>
+                    <input
+                      id="p90-price"
+                      type="number"
+                      min={1}
+                      max={VALIDATION.PLAN_PRICE_MAX}
+                      required
+                      value={plan90Price}
+                      onChange={(e) => setPlan90Price(e.target.value)}
+                      className="w-full px-3 py-2 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-2">
+              <button
+                type="submit"
+                disabled={savingConfig}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 disabled:opacity-60 transition-colors cursor-pointer min-h-[44px]"
+              >
+                <Save className="w-4 h-4 shrink-0" />
+                <span>{savingConfig ? 'Saving...' : 'Save Service & UPI Settings'}</span>
+              </button>
+            </div>
+          </section>
+        </form>
+      )}
+    </div>
+  );
+}

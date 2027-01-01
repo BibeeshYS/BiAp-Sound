@@ -57,6 +57,20 @@ if (!manifest.includes('android.permission.RECEIVE_SMS')) {
   }
 }
 
+if (!manifest.includes('android.permission.POST_NOTIFICATIONS')) {
+  if (/<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/.test(manifest)) {
+    manifest = manifest.replace(
+      /<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/,
+      `<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />`
+    );
+  } else {
+    manifest = manifest.replace(
+      /<application\b/,
+      `    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n\n    <application`
+    );
+  }
+}
+
 if (!manifest.includes('android.intent.action.TTS_SERVICE')) {
   const ttsQueryBlock = `
     <queries>

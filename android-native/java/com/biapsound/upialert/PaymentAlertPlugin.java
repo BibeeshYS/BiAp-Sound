@@ -10,6 +10,7 @@ import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -19,6 +20,7 @@ import android.speech.tts.UtteranceProgressListener;
 import android.text.TextUtils;
 
 import androidx.activity.result.IntentSenderRequest;
+import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSArray;
@@ -383,9 +385,59 @@ public class PaymentAlertPlugin extends Plugin {
         if (call.hasOption("allowBankSms")) {
             editor.putBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, Boolean.TRUE.equals(call.getBoolean("allowBankSms")));
         }
+        if (call.hasOption("prepaidEnforced")) {
+            editor.putBoolean(PaymentNotificationListenerService.KEY_PREPAID_ENFORCED, Boolean.TRUE.equals(call.getBoolean("prepaidEnforced")));
+        }
+        if (call.hasOption("validUntilMs")) {
+            Double validObj = call.getDouble("validUntilMs", 0.0d);
+            long validMs = validObj != null ? Math.max(0L, validObj.longValue()) : 0L;
+            editor.putLong(PaymentNotificationListenerService.KEY_VALID_UNTIL_MS, validMs);
+        }
 
         editor.apply();
         call.resolve();
+    }
+
+    @PluginMethod
+    public void showValidityNotification(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            JSObject ret = new JSObject();
+            ret.put("shown", false);
+            call.resolve(ret);
+            return;
+        }
+
+        String title = call.getString("title", "BiAp Sound Validity Reminder");
+        String body = call.getString("body", "Your validity is expiring soon. Open BiAp Sound to recharge.");
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            int perm = ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS);
+            if (perm != PackageManager.PERMISSION_GRANTED) {
+                Activity activity = getActivity();
+                if (activity != null) {
+                    ActivityCompat.requestPermissions(
+                        activity,
+                        new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                        4109
+                    );
+                }
+                JSObject ret = new JSObject();
+                ret.put("shown", false);
+                ret.put("requestedPermission", true);
+                call.resolve(ret);
+                return;
+            }
+        }
+
+        boolean shown = PaymentNotificationListenerService.postValidityReminderNotification(
+            ctx.getApplicationContext(),
+            title,
+            body
+        );
+        JSObject ret = new JSObject();
+        ret.put("shown", shown);
+        call.resolve(ret);
     }
 
     @PluginMethod

@@ -1,12 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { Volume2, CheckCircle2, Save } from 'lucide-react';
+import { Volume2, CheckCircle2, Save, ShieldCheck, CalendarClock } from 'lucide-react';
 import {
   CURRENCY_META,
+  EXPIRY_REMINDER_DAYS,
   VALIDATION,
   VOICE_LANGUAGES,
+  canSellerRecharge,
+  formatValidityDate,
+  getRechargeWindowOpenMs,
+  getRemainingValidityDays,
+  hasActiveValidity,
   type ChimeStyle,
   type CurrencyCode,
   type MerchantProfile,
+  type SubscriptionConfig,
   type VoiceLanguageCode,
 } from '../types';
 import { normalizeMobileNumber, type MerchantProfileUpdate } from '../lib/merchantService';
@@ -17,6 +24,9 @@ interface SettingsViewProps {
   preferredVoiceURI: string;
   onChangePreferredVoiceURI: (uri: string) => void;
   onSaveProfile: (updates: MerchantProfileUpdate) => Promise<void>;
+  isOwner?: boolean;
+  subscriptionConfig?: SubscriptionConfig;
+  onOpenRecharge?: () => void;
 }
 
 const CHIME_OPTIONS: { id: ChimeStyle; label: string; description: string }[] = [
@@ -31,6 +41,9 @@ export function SettingsView({
   preferredVoiceURI,
   onChangePreferredVoiceURI,
   onSaveProfile,
+  isOwner = false,
+  subscriptionConfig,
+  onOpenRecharge,
 }: SettingsViewProps) {
   const [shopName, setShopName] = useState(profile.shopName);
   const [mobileNumber, setMobileNumber] = useState(profile.mobileNumber);
@@ -180,8 +193,79 @@ export function SettingsView({
     }
   };
 
+  const isValidityActive = hasActiveValidity(profile);
+  const remainingDays = getRemainingValidityDays(profile.subscriptionValidUntilMs);
+  const rechargeAllowedNow = canSellerRecharge(profile);
+  const rechargeOpensMs = getRechargeWindowOpenMs(profile.subscriptionValidUntilMs);
+
   return (
     <form onSubmit={handleSubmit} className="max-w-4xl space-y-6">
+      {/* Prepaid Plan & Service Validity */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center gap-2">
+            {isOwner ? (
+              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : (
+              <CalendarClock className="w-4 h-4 text-emerald-600 shrink-0" />
+            )}
+            <h2 className="text-base font-semibold text-slate-900">
+              {isOwner ? 'Owner Service Account' : 'Prepaid Service Validity'}
+            </h2>
+          </div>
+
+          {isOwner ? (
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Unlimited owner access. Manage seller validity, approve UPI recharges, and update prepaid plans from the{' '}
+              <strong className="font-semibold text-slate-900">Owner Panel</strong>.
+            </p>
+          ) : subscriptionConfig && !subscriptionConfig.prepaidEnabled ? (
+            <p className="text-xs text-slate-600">
+              Prepaid billing is currently turned off by the service owner. All alerts are active.
+            </p>
+          ) : isValidityActive ? (
+            <div className="space-y-1">
+              <p className="text-xs text-slate-600 leading-relaxed">
+                <strong className="font-semibold text-emerald-700">
+                  Active · {remainingDays} {remainingDays === 1 ? 'day' : 'days'} remaining
+                </strong>{' '}
+                (valid until{' '}
+                <strong className="font-semibold text-slate-900">
+                  {formatValidityDate(profile.subscriptionValidUntilMs)}
+                </strong>
+                ){profile.subscriptionPlanLabel ? ` · ${profile.subscriptionPlanLabel}` : ''}.
+              </p>
+              {!rechargeAllowedNow && (
+                <p className="text-xs text-slate-500">
+                  Recharge opens {EXPIRY_REMINDER_DAYS} days before expiry (on{' '}
+                  <strong className="font-medium text-slate-700">
+                    {formatValidityDate(rechargeOpensMs)}
+                  </strong>
+                  ).
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-amber-700 font-medium">
+              No active prepaid validity. Recharge to keep voice alerts enabled.
+            </p>
+          )}
+        </div>
+
+        {!isOwner &&
+          (!subscriptionConfig || subscriptionConfig.prepaidEnabled) &&
+          rechargeAllowedNow &&
+          onOpenRecharge && (
+            <button
+              type="button"
+              onClick={onOpenRecharge}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px]"
+            >
+              <span>Recharge Now</span>
+            </button>
+          )}
+      </section>
+
       {/* Registered Seller Details */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div>
