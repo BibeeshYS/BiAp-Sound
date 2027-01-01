@@ -20,6 +20,7 @@ import {
   Smartphone,
   Unlink,
   Sun,
+  BatteryCharging,
 } from 'lucide-react';
 import {
   VOICE_LANGUAGES,
@@ -77,6 +78,64 @@ interface SoundboxViewProps {
   keepAwake?: boolean;
   onToggleKeepAwake?: () => void;
   wakeLockSupported?: boolean;
+  onRequestBatteryOptimization?: () => Promise<void>;
+  onRefreshNativeStatus?: () => Promise<void>;
+}
+
+function describeNativeSmsEvent(raw?: string): string {
+  const value = (raw || '').trim();
+  if (!value || value === 'waiting') {
+    return 'Waiting for next bank SMS (none received by app yet)';
+  }
+  if (value.startsWith('matched:')) return `Matched payment ${value.slice(8)}`;
+  if (value.startsWith('ignored_sender:')) {
+    return `Skipped sender "${value.slice(15)}" (not a recognized bank header)`;
+  }
+  if (value === 'no_credit_keyword') return 'Skipped last SMS (no credit/received word found)';
+  if (value === 'no_amount_found') return 'Skipped last SMS (could not find rupee amount)';
+  if (value === 'blocked_debit') return 'Blocked last SMS (detected as debit/failed/request)';
+  if (value === 'blocked_otp') return 'Blocked last SMS (detected as OTP/security alert)';
+  if (value === 'blocked_outgoing') return 'Blocked last SMS (outgoing payment)';
+  if (value.startsWith('below_min_amount:')) {
+    return `Skipped ₹${value.slice(17)} (below minimum alert amount in Settings)`;
+  }
+  if (value.startsWith('duplicate:')) return `Skipped ₹${value.slice(10)} (duplicate alert)`;
+  if (value.startsWith('utr_captured:')) return `Linked bank UTR for ₹${value.slice(13)} (no double voice)`;
+  if (value === 'paused_speaker_muted') return 'Paused — speaker is muted';
+  if (value === 'paused_validity_expired') return 'Paused — prepaid validity expired';
+  if (value === 'paused_bank_sms_off') return 'Paused — Bank SMS Only is unchecked';
+  return value;
+}
+
+function describeNativeTtsEvent(raw?: string): string {
+  const value = (raw || '').trim();
+  if (!value || value === 'waiting') return 'No voice alert played yet';
+  if (value.startsWith('spoken_vol0_')) return `Triggered at 0% volume (${value.slice(12)})`;
+  if (value.startsWith('spoken_')) return `Spoke OK (${value.slice(7)})`;
+  if (value === 'no_voice_pack_installed') return 'Voice pack missing — check Google Speech Services';
+  if (value === 'tts_init_timeout') return 'Speech engine timed out — open Google Speech Services';
+  if (value.startsWith('tts_init_failed_')) return `Speech engine failed (${value})`;
+  if (value.startsWith('speak_error_')) return `Speech playback error (${value})`;
+  return value;
+}
+
+function describeNativeReaderEvent(raw?: string): string {
+  const value = (raw || '').trim();
+  if (!value || value === 'waiting') return 'Waiting for notification';
+  if (value === 'connected') return 'Connected';
+  if (value === 'disconnected') return 'Disconnected — toggle Notification Access off/on';
+  if (value.startsWith('matched_')) return `Matched payment ₹${value.slice(8)}`;
+  if (value.startsWith('utr_captured_')) return `Linked UTR for ₹${value.slice(13)}`;
+  if (value.startsWith('below_min_amount:')) return `Skipped ₹${value.slice(17)} (below minimum)`;
+  if (value.startsWith('ignored_sender:')) return `Skipped sender "${value.slice(15)}"`;
+  if (value === 'no_credit_keyword') return 'Skipped (no credit word)';
+  if (value === 'no_amount_found') return 'Skipped (no rupee amount)';
+  if (value === 'blocked_debit') return 'Blocked (debit/failed/request)';
+  if (value === 'blocked_otp') return 'Blocked (OTP/security)';
+  if (value === 'blocked_outgoing') return 'Blocked (outgoing)';
+  if (value === 'paused_speaker_muted') return 'Paused — speaker muted';
+  if (value === 'paused_validity_expired') return 'Paused — validity expired';
+  return value;
 }
 
 const WAVE_BARS = [30, 58, 86, 44, 96, 64, 78, 36, 92, 54, 72, 40, 84, 50, 68, 34];
@@ -111,6 +170,8 @@ export function SoundboxView({
   keepAwake = false,
   onToggleKeepAwake,
   wakeLockSupported = false,
+  onRequestBatteryOptimization,
+  onRefreshNativeStatus,
 }: SoundboxViewProps) {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedUpi, setCopiedUpi] = useState<boolean>(false);
@@ -668,6 +729,41 @@ export function SoundboxView({
                 </p>
               </div>
 
+              {nativeStatus.isNativeAndroid && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl border text-xs ${
+                    nativeStatus.batteryOptimizationIgnored
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                      : 'bg-amber-50 border-amber-200 text-amber-950'
+                  }`}
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <BatteryCharging className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="font-semibold">
+                        {nativeStatus.counterServiceRunning
+                          ? 'Locked-screen alerts active'
+                          : 'Locked-screen background speaker'}
+                      </p>
+                      <p className="mt-0.5 opacity-90 leading-relaxed">
+                        {nativeStatus.batteryOptimizationIgnored
+                          ? 'Battery optimization is off — payments will announce even while the phone is locked.'
+                          : 'Allow unrestricted battery so Android does not pause alerts when the screen is locked.'}
+                      </p>
+                    </div>
+                  </div>
+                  {!nativeStatus.batteryOptimizationIgnored && onRequestBatteryOptimization && (
+                    <button
+                      type="button"
+                      onClick={() => void onRequestBatteryOptimization()}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap cursor-pointer min-h-[38px]"
+                    >
+                      Allow Unrestricted
+                    </button>
+                  )}
+                </div>
+              )}
+
               {onUnlinkCounterDevice && (
                 <div className="pt-2 border-t border-slate-100">
                   {!confirmUnlink ? (
@@ -816,6 +912,77 @@ export function SoundboxView({
                     </button>
                   </div>
                 )}
+
+                {!nativeStatus.batteryOptimizationIgnored && onRequestBatteryOptimization && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <BatteryCharging className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <p className="font-semibold">Keep Alerts Alive While Locked</p>
+                        <p className="text-amber-900 mt-0.5 leading-relaxed">
+                          Disable battery optimization so Android does not delay announcements when the phone is locked.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void onRequestBatteryOptimization()}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap cursor-pointer min-h-[38px]"
+                    >
+                      Allow Unrestricted
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
+                    nativeStatus.mediaVolumePercent === 0 ||
+                    Boolean(nativeStatus.validityBlockReason) ||
+                    (nativeStatus.lastSmsEvent &&
+                      nativeStatus.lastSmsEvent !== 'waiting' &&
+                      !nativeStatus.lastSmsEvent.startsWith('matched:') &&
+                      !nativeStatus.lastSmsEvent.startsWith('utr_captured:'))
+                      ? 'bg-amber-50 border-amber-200 text-amber-950'
+                      : 'bg-slate-50 border-slate-200 text-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-semibold text-slate-900">
+                      Live SMS &amp; Voice Check
+                      {typeof nativeStatus.mediaVolumePercent === 'number'
+                        ? ` · Media Vol ${nativeStatus.mediaVolumePercent}%`
+                        : ''}
+                    </p>
+                    {onRefreshNativeStatus && (
+                      <button
+                        type="button"
+                        onClick={() => void onRefreshNativeStatus()}
+                        className="font-semibold text-slate-700 hover:text-slate-900 underline underline-offset-2 cursor-pointer"
+                      >
+                        Refresh
+                      </button>
+                    )}
+                  </div>
+                  <p>
+                    <strong className="font-medium text-slate-900">Last SMS:</strong>{' '}
+                    {describeNativeSmsEvent(nativeStatus.lastSmsEvent)}
+                  </p>
+                  {nativeStatus.hasPermission && (
+                    <p>
+                      <strong className="font-medium text-slate-900">Reader:</strong>{' '}
+                      {describeNativeReaderEvent(nativeStatus.lastReaderEvent)}
+                    </p>
+                  )}
+                  <p>
+                    <strong className="font-medium text-slate-900">Voice:</strong>{' '}
+                    {describeNativeTtsEvent(nativeStatus.lastTtsEvent)}
+                  </p>
+                  {nativeStatus.mediaVolumePercent === 0 && (
+                    <p className="font-semibold text-amber-900">
+                      Media volume is 0% — press Volume Up on your phone to hear voice alerts.
+                    </p>
+                  )}
+                </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
                   <div className="text-xs text-slate-700 leading-relaxed">

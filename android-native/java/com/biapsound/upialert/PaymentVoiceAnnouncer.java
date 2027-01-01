@@ -37,9 +37,9 @@ public final class PaymentVoiceAnnouncer {
     private static final long DEDUP_TEXT_WINDOW_MS = 18_000L;     // 18 seconds for same text
     private static final long DEDUP_AMOUNT_WINDOW_MS = 12_000L;   // 12 seconds cross-source same amount
     private static final int MAX_PENDING_QUEUE = 50;
-    private static final long TTS_INIT_WATCHDOG_MS = 3_200L;
-    private static final long SPEECH_DONE_TIMEOUT_MS = 6_500L;
-    private static final long CHIME_TO_SPEECH_GAP_MS = 220L;
+    private static final long TTS_INIT_WATCHDOG_MS = 2_200L;
+    private static final long SPEECH_DONE_TIMEOUT_MS = 5_500L;
+    private static final long CHIME_TO_SPEECH_GAP_MS = 180L;
 
     private static final Map<String, Long> recentDedupMap = new HashMap<>();
     private static final Map<String, String> recentCrossUtrMap = new HashMap<>();
@@ -244,6 +244,19 @@ public final class PaymentVoiceAnnouncer {
         announceInternal(context, payment, System.currentTimeMillis(), 0L, false, null, resultCallback);
     }
 
+    /**
+     * Announces a synced payment on a linked Counter Phone while locked/backgrounded.
+     * Reuses the exact same chime, WakeLock, audio focus, and TTS fallback engine without
+     * queueing into the owner's read-write pendingPayments storage.
+     */
+    public static void announceCounterPayment(
+        Context context,
+        PaymentNotificationParser.ParsedPayment payment,
+        long timestamp
+    ) {
+        announceInternal(context, payment, timestamp, 0L, false, null, null);
+    }
+
     private static void announceInternal(
         Context context,
         PaymentNotificationParser.ParsedPayment payment,
@@ -347,7 +360,8 @@ public final class PaymentVoiceAnnouncer {
                 sessionId,
                 completeOnce,
                 resultCallback,
-                preferredEngine != null ? preferredEngine : activeTtsEngine
+                preferredEngine != null ? preferredEngine : activeTtsEngine,
+                true
             );
             if (spokeOrRetried) {
                 return;
@@ -447,7 +461,8 @@ public final class PaymentVoiceAnnouncer {
                 sessionId,
                 completeOnce,
                 resultCallback,
-                preferredEngine
+                preferredEngine,
+                false
             );
         });
 
@@ -503,7 +518,8 @@ public final class PaymentVoiceAnnouncer {
         long sessionId,
         Runnable completeOnce,
         SpeakResultCallback resultCallback,
-        String currentEngine
+        String currentEngine,
+        boolean isWarmReuse
     ) {
         if (tts == null || sessionId != activeSessionId) {
             return false;
@@ -570,6 +586,7 @@ public final class PaymentVoiceAnnouncer {
             public void onError(String id) {
                 if (utteranceId.equals(id)) {
                     mainHandler.post(() -> {
+                        shutdownActiveTts();
                         recordLastTtsEvent(appCtx, "tts_utterance_error");
                         if (deliverToApp) {
                             releaseCrossSourceDedupOnFailure(payment);
@@ -599,8 +616,23 @@ public final class PaymentVoiceAnnouncer {
             }
 
             if (speakCode != TextToSpeech.SUCCESS) {
-                // Mark warm instance unhealthy so next alert re-initializes cleanly
-                activeTtsReady = false;
+                // Re-initialize cleanly once if a cached warm TTS binding went stale while sleeping
+                // or if the default OEM engine rejected speak().
+                shutdownActiveTts();
+                if (isWarmReuse || !"com.google.android.tts".equals(currentEngine)) {
+                    recordLastTtsEvent(appCtx, "speak_error_" + speakCode + "_retrying_google");
+                    startSpeechSessionOnMainThread(
+                        appCtx,
+                        payment,
+                        timestamp,
+                        deliverToApp,
+                        sessionId,
+                        completeOnce,
+                        resultCallback,
+                        "com.google.android.tts"
+                    );
+                    return;
+                }
             }
 
             boolean spokenAudibly = (speakCode == TextToSpeech.SUCCESS) && plan.hasSupportedLanguage;

@@ -19,6 +19,28 @@ export interface NativeAlertStatus {
   allowUpiApps: boolean;
   allowBankSms: boolean;
   pendingCount: number;
+  batteryOptimizationIgnored?: boolean;
+  counterServiceRunning?: boolean;
+}
+
+export interface NativeCounterServiceConfig {
+  merchantId: string;
+  shopName: string;
+  idToken: string;
+  refreshToken?: string;
+  firebaseApiKey: string;
+  firebaseProjectId: string;
+  firestoreDatabaseId: string;
+  language: VoiceLanguageCode;
+  voiceRate: number;
+  voiceVolume: number;
+  announcePayer: boolean;
+  announceMethod: boolean;
+  minAlertAmount: number;
+  prepaidEnforced: boolean;
+  validUntilMs: number;
+  seenIds?: string[];
+  seenIdsInitialized?: boolean;
 }
 
 export interface NativeDetectedPayment {
@@ -112,6 +134,17 @@ interface PaymentAlertCapacitorPlugin {
     shown: boolean;
     requestedPermission?: boolean;
   }>;
+  requestIgnoreBatteryOptimizations?: () => Promise<{
+    opened: boolean;
+    alreadyIgnored: boolean;
+  }>;
+  startCounterService?: (config: NativeCounterServiceConfig) => Promise<{ started: boolean }>;
+  stopCounterService?: () => Promise<{ stopped: boolean }>;
+  updateCounterSeenIds?: (options: {
+    seenIds: string[];
+    seenIdsInitialized?: boolean;
+  }) => Promise<void>;
+  consumeCounterSpokenIds?: () => Promise<{ ids: string[] }>;
   addListener?: (
     eventName: 'paymentDetected' | 'paymentSpeechFallback' | 'googleAuthCallback',
     callback: (payload: never) => void
@@ -503,3 +536,73 @@ export async function showAppValidityNotification(
   }
   return false;
 }
+
+export async function requestIgnoreBatteryOptimizations(): Promise<{
+  opened: boolean;
+  alreadyIgnored: boolean;
+}> {
+  const plugin = getPlugin();
+  if (!plugin?.requestIgnoreBatteryOptimizations) {
+    return { opened: false, alreadyIgnored: false };
+  }
+  try {
+    const res = await plugin.requestIgnoreBatteryOptimizations();
+    return {
+      opened: Boolean(res?.opened),
+      alreadyIgnored: Boolean(res?.alreadyIgnored),
+    };
+  } catch {
+    return { opened: false, alreadyIgnored: false };
+  }
+}
+
+export async function startNativeCounterService(
+  config: NativeCounterServiceConfig
+): Promise<boolean> {
+  const plugin = getPlugin();
+  if (!plugin?.startCounterService) return false;
+  try {
+    const res = await plugin.startCounterService(config);
+    return Boolean(res?.started);
+  } catch {
+    return false;
+  }
+}
+
+export async function stopNativeCounterService(): Promise<void> {
+  const plugin = getPlugin();
+  if (!plugin?.stopCounterService) return;
+  try {
+    await plugin.stopCounterService();
+  } catch {
+    // Ignore stop error
+  }
+}
+
+export async function syncNativeCounterSeenIds(
+  seenIds: string[],
+  seenIdsInitialized = true
+): Promise<void> {
+  const plugin = getPlugin();
+  if (!plugin?.updateCounterSeenIds) return;
+  try {
+    await plugin.updateCounterSeenIds({
+      seenIds: seenIds.slice(0, 500),
+      seenIdsInitialized,
+    });
+  } catch {
+    // Ignore native bridge sync error
+  }
+}
+
+export async function consumeNativeCounterSpokenIds(): Promise<string[]> {
+  const plugin = getPlugin();
+  if (!plugin?.consumeCounterSpokenIds) return [];
+  try {
+    const res = await plugin.consumeCounterSpokenIds();
+    return Array.isArray(res?.ids) ? res.ids : [];
+  } catch {
+    return [];
+  }
+}
+

@@ -218,6 +218,12 @@ public final class PaymentNotificationParser {
         Pattern.CASE_INSENSITIVE
     );
 
+    // Strip anti-fraud disclaimer tails ("If not done by you...", "report unauthorized...") before debit checks
+    private static final Pattern DISCLAIMER_TAIL_PATTERN = Pattern.compile(
+        "\\b(?:if\\s+(?:not\\s+(?:done|initiated|authorized)|this\\s+was\\s+not|debited\\s+in\\s+error|you\\s+have\\s+not)|in\\s+case\\s+(?:not\\s+done|of\\s+dispute|you\\s+did\\s+not)|not\\s+you\\s*\\?|to\\s+report\\s+(?:unauthorized|fraud)|for\\s+(?:dispute|queries|any\\s+issue)).*$",
+        Pattern.CASE_INSENSITIVE
+    );
+
     // Outgoing transfer phrases unless explicitly directed to your own account
     private static final Pattern SOFT_OUTGOING_PATTERN = Pattern.compile(
         "\\b(?:paid\\s+to|sent\\s+to|transferred\\s+to)\\s+(?!your\\b|you\\b|a/c\\b|acct\\b)",
@@ -225,7 +231,7 @@ public final class PaymentNotificationParser {
     );
 
     private static final Pattern CREDIT_PATTERN = Pattern.compile(
-        "\\b(credited|received|deposited|paid\\s+you|paid\\s+to\\s+you|sent\\s+you|sent\\s+to\\s+you|has\\s+paid|has\\s+sent\\s+(?:you\\s+)?(?:rs\\.?|inr\\.?|₹)|money\\s+received|payment\\s+received|received\\s+from|credited\\s+by|credited\\s+with|credited\\s+to|credit\\s*(?:by|of|for|to|with|in|alert|:|rs\\.?|inr\\.?|₹)|has\\s+a\\s+credit|cr\\.?(?:\\s+(?:by|to|of|with|for|in|rs\\.?|inr\\.?|₹|\\d)|\\s*[:\\-]\\s*(?:rs\\.?|inr\\.?|₹|\\d))|upi[\\s\\-]*cr\\b|amt\\s+credited|upi\\s+credit|transferred\\s+to\\s+your|settled\\s+to\\s+your|added\\s+to\\s+your|money\\s+transfer\\s*[:\\-]\\s*(?:rs\\.?|inr\\.?|₹))",
+        "\\b(credited|received|recd\\.?|recvd\\.?|deposited|paid\\s+you|paid\\s+to\\s+you|sent\\s+you|sent\\s+to\\s+you|has\\s+paid|has\\s+sent\\s+(?:you\\s+)?(?:rs\\.?|inr\\.?|₹)|money\\s+received|payment\\s+received|received\\s+from|credited\\s+by|credited\\s+with|credited\\s+to|credit\\s*(?:by|of|for|to|with|in|alert|:|rs\\.?|inr\\.?|₹)|has\\s+a\\s+credit|cr\\.?(?:\\s*(?:by|to|of|with|for|in|rs\\.?|inr\\.?|₹|\\d|[:\\-]))|upi[\\s\\-/]*cr\\b|imps[\\s\\-/]*cr\\b|amt\\s+credited|upi\\s+credit|transferred\\s+to\\s+your|settled\\s+to\\s+your|added\\s+to\\s+your|money\\s+transfer\\s*[:\\-]\\s*(?:rs\\.?|inr\\.?|₹))",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -239,7 +245,9 @@ public final class PaymentNotificationParser {
         // Explicit currency prefix: Rs. 250.00, INR 1250.50, INR.500, Rs:250, ₹1,00,000
         Pattern.compile("(?:rs\\.?|inr\\.?|₹)[:\\s]*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
         // SBI & Indian bank format without currency symbol: "credited by 1.00", "credited with 1250.50", "received 250"
-        Pattern.compile("(?:received|credited|deposited|paid\\s+you|sent\\s+you|cr\\.?)\\s+(?:(?:by|with|of|for)\\s+)?(?:rs\\.?|inr\\.?|₹)?[:\\s]*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        Pattern.compile("(?:received|recd\\.?|recvd\\.?|credited|deposited|paid\\s+you|sent\\s+you|cr\\.?)\\s+(?:(?:by|with|of|for)\\s+)?(?:rs\\.?|inr\\.?|₹)?[:\\s]*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        // Prefix-less amount before credit verb: "100.00 credited to A/c", "1.00 Cr to A/c"
+        Pattern.compile("(?:^|[\\s:])([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)\\s+(?:has\\s+been\\s+|is\\s+)?(?:credited|deposited|received|recd\\.?|cr\\.?\\s*(?:to|in|by))\\b", Pattern.CASE_INSENSITIVE),
         // Currency suffix: 250 Rs, 1250.50 INR, 50 rupees
         Pattern.compile("([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)\\s*(?:rs\\.?|inr\\.?|rupees?|₹)", Pattern.CASE_INSENSITIVE)
     };
@@ -330,16 +338,20 @@ public final class PaymentNotificationParser {
             }
         }
 
-        // Always block explicit OTPs and outgoing debits/requests
-        if (STRICT_OTP_PATTERN.matcher(combined).find()) {
+        // Always block explicit OTPs and outgoing debits/requests (ignoring anti-fraud disclaimer footers)
+        String withoutDisclaimer = DISCLAIMER_TAIL_PATTERN.matcher(combined).replaceAll("").trim();
+        if (withoutDisclaimer.isEmpty()) {
+            withoutDisclaimer = combined;
+        }
+        if (STRICT_OTP_PATTERN.matcher(withoutDisclaimer).find()) {
             return new ParseOutcome(null, "blocked_otp");
         }
-        if (HARD_DEBIT_PATTERN.matcher(combined).find()) {
+        if (HARD_DEBIT_PATTERN.matcher(withoutDisclaimer).find()) {
             return new ParseOutcome(null, "blocked_debit");
         }
 
         // Must clearly state a credit / received payment
-        boolean hasCredit = CREDIT_PATTERN.matcher(combined).find();
+        boolean hasCredit = CREDIT_PATTERN.matcher(withoutDisclaimer).find();
         if (!hasCredit) {
             if (SOFT_OTP_PATTERN.matcher(combined).find()) {
                 return new ParseOutcome(null, "blocked_otp");
@@ -348,9 +360,10 @@ public final class PaymentNotificationParser {
         }
 
         // Guard against outgoing phrases unless message explicitly confirms incoming credit
-        if (SOFT_OUTGOING_PATTERN.matcher(combined).find()
-            && !combined.toLowerCase(Locale.ROOT).contains("credited")
-            && !combined.toLowerCase(Locale.ROOT).contains("received")) {
+        if (SOFT_OUTGOING_PATTERN.matcher(withoutDisclaimer).find()
+            && !withoutDisclaimer.toLowerCase(Locale.ROOT).contains("credited")
+            && !withoutDisclaimer.toLowerCase(Locale.ROOT).contains("received")
+            && !withoutDisclaimer.toLowerCase(Locale.ROOT).contains("recd")) {
             return new ParseOutcome(null, "blocked_outgoing");
         }
 

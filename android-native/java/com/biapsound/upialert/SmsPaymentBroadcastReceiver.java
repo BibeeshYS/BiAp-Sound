@@ -178,7 +178,7 @@ public class SmsPaymentBroadcastReceiver extends BroadcastReceiver {
             appCtx,
             parsed,
             timestamp,
-            150L,
+            0L,
             () -> {
                 safetyHandler.removeCallbacks(finishOnce);
                 finishOnce.run();

@@ -15,6 +15,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
@@ -41,6 +42,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Capacitor bridge plugin exposing:
@@ -65,14 +68,20 @@ import java.lang.ref.WeakReference;
 public class PaymentAlertPlugin extends Plugin {
 
     private static WeakReference<PaymentAlertPlugin> activeInstance = new WeakReference<>(null);
+    private static volatile boolean appInForeground = true;
     private static JSObject pendingAuthPayload = null;
     private static PluginCall pendingPhoneHintCall = null;
     private TextToSpeech testTts;
+
+    public static boolean isAppInForeground() {
+        return appInForeground;
+    }
 
     @Override
     public void load() {
         super.load();
         activeInstance = new WeakReference<>(this);
+        appInForeground = true;
         Context ctx = getContext();
         if (ctx != null && isNotificationListenerEnabled(ctx)) {
             PaymentNotificationListenerService.requestRebindIfNeeded(ctx);
@@ -80,7 +89,23 @@ public class PaymentAlertPlugin extends Plugin {
     }
 
     @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        appInForeground = true;
+    }
+
+    @Override
+    protected void handleOnPause() {
+        appInForeground = false;
+        if (CounterSpeakerForegroundService.isRunning()) {
+            CounterSpeakerForegroundService.triggerImmediatePoll();
+        }
+        super.handleOnPause();
+    }
+
+    @Override
     protected void handleOnDestroy() {
+        appInForeground = false;
         if (testTts != null) {
             testTts.stop();
             testTts.shutdown();
@@ -337,6 +362,233 @@ public class PaymentAlertPlugin extends Plugin {
         ret.put("allowUpiApps", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_UPI_APPS, true));
         ret.put("allowBankSms", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true));
         ret.put("pendingCount", pendingCount);
+        ret.put("batteryOptimizationIgnored", isIgnoringBatteryOptimizationsInternal(ctx));
+        ret.put("counterServiceRunning", CounterSpeakerForegroundService.isRunning());
+        call.resolve(ret);
+    }
+
+    private boolean isIgnoringBatteryOptimizationsInternal(Context context) {
+        if (context == null) return false;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        try {
+            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(context.getPackageName());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    @PluginMethod
+    public void requestIgnoreBatteryOptimizations(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            JSObject ret = new JSObject();
+            ret.put("opened", false);
+            ret.put("alreadyIgnored", false);
+            call.resolve(ret);
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || isIgnoringBatteryOptimizationsInternal(ctx)) {
+            JSObject ret = new JSObject();
+            ret.put("opened", false);
+            ret.put("alreadyIgnored", true);
+            call.resolve(ret);
+            return;
+        }
+        try {
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + ctx.getPackageName()));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            ret.put("alreadyIgnored", false);
+            call.resolve(ret);
+        } catch (Exception e) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(fallback);
+                JSObject ret = new JSObject();
+                ret.put("opened", true);
+                ret.put("alreadyIgnored", false);
+                call.resolve(ret);
+            } catch (Exception fallbackErr) {
+                call.reject("Unable to open battery optimization settings: " + fallbackErr.getMessage());
+            }
+        }
+    }
+
+    @PluginMethod
+    public void startCounterService(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Android context unavailable.");
+            return;
+        }
+        String merchantId = call.getString("merchantId", "");
+        String idToken = call.getString("idToken", "");
+        String refreshToken = call.getString("refreshToken", "");
+        String apiKey = call.getString("firebaseApiKey", "");
+        String projectId = call.getString("firebaseProjectId", "");
+        String databaseId = call.getString("firestoreDatabaseId", "");
+        String shopName = call.getString("shopName", "BiAp Sound Counter");
+
+        if (merchantId == null || merchantId.trim().isEmpty()
+            || apiKey == null || apiKey.trim().isEmpty()
+            || projectId == null || projectId.trim().isEmpty()
+            || databaseId == null || databaseId.trim().isEmpty()) {
+            call.reject("Missing counter speaker configuration.");
+            return;
+        }
+
+        SharedPreferences prefs = ctx.getSharedPreferences(
+            PaymentNotificationListenerService.PREFS_NAME,
+            Context.MODE_PRIVATE
+        );
+
+        boolean prepaidEnforced = Boolean.TRUE.equals(call.getBoolean("prepaidEnforced", false));
+        Double validObj = call.getDouble("validUntilMs", 0.0d);
+        long validUntilMs = validObj != null ? Math.max(0L, validObj.longValue()) : 0L;
+        Float minAmtObj = call.getFloat("minAlertAmount", 0f);
+        float minAlertAmount = minAmtObj != null ? Math.max(0f, minAmtObj) : 0f;
+
+        String prevMerchantId = prefs.getString(CounterSpeakerForegroundService.KEY_COUNTER_MERCHANT_ID, "");
+        if (!merchantId.trim().equals(prevMerchantId)) {
+            CounterSpeakerForegroundService.clearSessionState();
+        }
+
+        SharedPreferences.Editor editor = prefs.edit();
+        // Keep SMS/notification readers OFF on Counter Phones
+        editor.putBoolean(PaymentNotificationListenerService.KEY_ENABLED, false);
+        editor.putBoolean(PaymentNotificationListenerService.KEY_ALLOW_UPI_APPS, false);
+        editor.putBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, false);
+
+        // Save counter voice prefs so PaymentVoiceAnnouncer uses Counter Phone's local settings
+        if (call.hasOption("language")) {
+            String lang = call.getString("language", "en-IN");
+            if (lang != null) editor.putString(PaymentNotificationListenerService.KEY_LANGUAGE, lang);
+        }
+        if (call.hasOption("voiceRate")) {
+            Float rate = call.getFloat("voiceRate", 1.0f);
+            if (rate != null) editor.putFloat(PaymentNotificationListenerService.KEY_VOICE_RATE, rate);
+        }
+        if (call.hasOption("voiceVolume")) {
+            Float vol = call.getFloat("voiceVolume", 1.0f);
+            if (vol != null) editor.putFloat(PaymentNotificationListenerService.KEY_VOICE_VOLUME, vol);
+        }
+        if (call.hasOption("announcePayer")) {
+            editor.putBoolean(
+                PaymentNotificationListenerService.KEY_ANNOUNCE_PAYER,
+                Boolean.TRUE.equals(call.getBoolean("announcePayer"))
+            );
+        }
+        if (call.hasOption("announceMethod")) {
+            editor.putBoolean(
+                PaymentNotificationListenerService.KEY_ANNOUNCE_METHOD,
+                Boolean.TRUE.equals(call.getBoolean("announceMethod"))
+            );
+        }
+
+        editor.putBoolean(CounterSpeakerForegroundService.KEY_COUNTER_ACTIVE, true);
+        editor.putString(CounterSpeakerForegroundService.KEY_COUNTER_MERCHANT_ID, merchantId.trim());
+        editor.putString(CounterSpeakerForegroundService.KEY_COUNTER_SHOP_NAME, shopName != null ? shopName.trim() : "BiAp Sound Counter");
+        if (idToken != null && !idToken.trim().isEmpty()) {
+            editor.putString(CounterSpeakerForegroundService.KEY_COUNTER_ID_TOKEN, idToken.trim());
+            editor.putLong(
+                CounterSpeakerForegroundService.KEY_COUNTER_TOKEN_EXPIRY_MS,
+                System.currentTimeMillis() + 50L * 60_000L
+            );
+        }
+        if (refreshToken != null && !refreshToken.trim().isEmpty()) {
+            editor.putString(CounterSpeakerForegroundService.KEY_COUNTER_REFRESH_TOKEN, refreshToken.trim());
+        }
+        editor.putString(CounterSpeakerForegroundService.KEY_COUNTER_API_KEY, apiKey.trim());
+        editor.putString(CounterSpeakerForegroundService.KEY_COUNTER_PROJECT_ID, projectId.trim());
+        editor.putString(CounterSpeakerForegroundService.KEY_COUNTER_DATABASE_ID, databaseId.trim());
+        editor.putBoolean(CounterSpeakerForegroundService.KEY_COUNTER_PREPAID_ENFORCED, prepaidEnforced);
+        editor.putLong(CounterSpeakerForegroundService.KEY_COUNTER_VALID_UNTIL_MS, validUntilMs);
+        editor.putFloat(CounterSpeakerForegroundService.KEY_COUNTER_MIN_AMOUNT, minAlertAmount);
+        editor.apply();
+
+        JSArray seenArr = call.getArray("seenIds");
+        if (seenArr != null) {
+            List<String> ids = new ArrayList<>();
+            for (int i = 0; i < seenArr.length(); i++) {
+                try {
+                    String id = seenArr.getString(i);
+                    if (id != null && !id.trim().isEmpty()) ids.add(id.trim());
+                } catch (JSONException ignored) {
+                    // Skip invalid entry
+                }
+            }
+            if (!ids.isEmpty() || Boolean.TRUE.equals(call.getBoolean("seenIdsInitialized", false))) {
+                CounterSpeakerForegroundService.seedSeenIds(ids, true);
+            }
+        }
+
+        try {
+            Intent svcIntent = new Intent(ctx, CounterSpeakerForegroundService.class);
+            svcIntent.setAction(CounterSpeakerForegroundService.ACTION_START);
+            ContextCompat.startForegroundService(ctx, svcIntent);
+            JSObject ret = new JSObject();
+            ret.put("started", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Unable to start background counter speaker service: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void stopCounterService(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx != null) {
+            SharedPreferences prefs = ctx.getSharedPreferences(
+                PaymentNotificationListenerService.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            CounterSpeakerForegroundService.clearStoredCredentials(prefs);
+            CounterSpeakerForegroundService.clearSessionState();
+            try {
+                Intent svcIntent = new Intent(ctx, CounterSpeakerForegroundService.class);
+                ctx.stopService(svcIntent);
+            } catch (Exception ignored) {
+                // Ignore if already stopped
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("stopped", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void updateCounterSeenIds(PluginCall call) {
+        JSArray seenArr = call.getArray("seenIds");
+        boolean markSeeded = Boolean.TRUE.equals(call.getBoolean("seenIdsInitialized", true));
+        if (seenArr != null) {
+            List<String> ids = new ArrayList<>();
+            for (int i = 0; i < seenArr.length(); i++) {
+                try {
+                    String id = seenArr.getString(i);
+                    if (id != null && !id.trim().isEmpty()) ids.add(id.trim());
+                } catch (JSONException ignored) {
+                    // Skip invalid entry
+                }
+            }
+            CounterSpeakerForegroundService.seedSeenIds(ids, markSeeded);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void consumeCounterSpokenIds(PluginCall call) {
+        List<String> ids = CounterSpeakerForegroundService.drainSpokenWhileLockedIds();
+        JSArray arr = new JSArray();
+        for (String id : ids) {
+            arr.put(id);
+        }
+        JSObject ret = new JSObject();
+        ret.put("ids", arr);
         call.resolve(ret);
     }
 

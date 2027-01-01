@@ -76,6 +76,43 @@ if (!manifest.includes('android.permission.POST_NOTIFICATIONS')) {
   }
 }
 
+if (!manifest.includes('android.permission.FOREGROUND_SERVICE')) {
+  const fgsBlock = `<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />`;
+  if (/<uses-permission android:name="android\.permission\.WAKE_LOCK"\s*\/>/.test(manifest)) {
+    manifest = manifest.replace(
+      /<uses-permission android:name="android\.permission\.WAKE_LOCK"\s*\/>/,
+      `<uses-permission android:name="android.permission.WAKE_LOCK" />\n    ${fgsBlock}`
+    );
+  } else {
+    manifest = manifest.replace(/<application\b/, `    ${fgsBlock}\n\n    <application`);
+  }
+} else if (!manifest.includes('android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK')) {
+  manifest = manifest.replace(
+    /<uses-permission android:name="android\.permission\.FOREGROUND_SERVICE"\s*\/>/,
+    `<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />`
+  );
+}
+
+for (const perm of [
+  'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+  'android.permission.ACCESS_WIFI_STATE',
+  'android.permission.ACCESS_NETWORK_STATE',
+]) {
+  if (!manifest.includes(perm)) {
+    if (/<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/.test(manifest)) {
+      manifest = manifest.replace(
+        /<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/,
+        `<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="${perm}" />`
+      );
+    } else {
+      manifest = manifest.replace(
+        /<application\b/,
+        `    <uses-permission android:name="${perm}" />\n\n    <application`
+      );
+    }
+  }
+}
+
 if (!manifest.includes('android.intent.action.TTS_SERVICE')) {
   const ttsQueryBlock = `
     <queries>
@@ -101,6 +138,16 @@ if (!manifest.includes('PaymentNotificationListenerService')) {
         </service>
 `;
   manifest = manifest.replace(/<\/application>/, `${serviceBlock}    </application>`);
+}
+
+if (!manifest.includes('CounterSpeakerForegroundService')) {
+  const counterServiceBlock = `
+        <service
+            android:name=".CounterSpeakerForegroundService"
+            android:foregroundServiceType="mediaPlayback"
+            android:exported="false" />
+`;
+  manifest = manifest.replace(/<\/application>/, `${counterServiceBlock}    </application>`);
 }
 
 if (!manifest.includes('SmsPaymentBroadcastReceiver')) {
@@ -130,7 +177,7 @@ if (!manifest.includes('android:scheme="biapsound"')) {
 }
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');
-console.log('Patched AndroidManifest.xml with PaymentNotificationListenerService, SmsPaymentBroadcastReceiver, TTS queries, and auth deep link.');
+console.log('Patched AndroidManifest.xml with PaymentNotificationListenerService, CounterSpeakerForegroundService, SmsPaymentBroadcastReceiver, TTS queries, battery/foreground permissions, and auth deep link.');
 
 // 3. Add Google Play Services Auth dependency & sync versionCode/versionName from app-version.json
 const buildGradlePath = path.join(root, 'android', 'app', 'build.gradle');

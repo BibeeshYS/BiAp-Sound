@@ -22,10 +22,13 @@ export type SmsVerificationResult =
     };
 
 const CREDIT_KEYWORDS =
-  /\b(credited|received|credit\s*(?:alert|by|of|for|to|with|in|:|rs\.?|inr\.?|₹)|has\s+a\s+credit|deposited|paid\s+you|paid\s+to\s+you|sent\s+you|sent\s+to\s+you|added\s+to\s+your|settled\s+to\s+your|transferred\s+to\s+your|cr\.?(?:\s+(?:by|to|of|with|for|in|rs\.?|inr\.?|₹|\d)|\s*[:\-]\s*(?:rs\.?|inr\.?|₹|\d))|upi[\s\-]*cr\b|money\s+transfer\s*[:\-]\s*(?:rs\.?|inr\.?|₹))/i;
+  /\b(credited|received|recd\.?|recvd\.?|credit\s*(?:alert|by|of|for|to|with|in|:|rs\.?|inr\.?|₹)|has\s+a\s+credit|deposited|paid\s+you|paid\s+to\s+you|sent\s+you|sent\s+to\s+you|added\s+to\s+your|settled\s+to\s+your|transferred\s+to\s+your|cr\.?(?:\s*(?:by|to|of|with|for|in|rs\.?|inr\.?|₹|\d|[:\-]))|upi[\s\-/]*cr\b|imps[\s\-/]*cr\b|money\s+transfer\s*[:\-]\s*(?:rs\.?|inr\.?|₹))/i;
 
 const HARD_DEBIT_KEYWORDS =
   /\b(debited|withdrawn|spent|purchase\s+of|deducted|you\s+paid|you\s+sent|dr\.?\s+from|auto-?pay\s+debited|collect\s+request|has\s+requested|requesting\s+money|payment\s+declined|transaction\s+declined|payment\s+failed|transaction\s+failed|has\s+been\s+reversed|is\s+reversed|was\s+reversed)\b/i;
+
+const DISCLAIMER_TAIL_PATTERN =
+  /\b(?:if\s+(?:not\s+(?:done|initiated|authorized)|this\s+was\s+not|debited\s+in\s+error|you\s+have\s+not)|in\s+case\s+(?:not\s+done|of\s+dispute|you\s+did\s+not)|not\s+you\s*\?|to\s+report\s+(?:unauthorized|fraud)|for\s+(?:dispute|queries|any\s+issue)).*$/i;
 
 const SOFT_OUTGOING_KEYWORDS =
   /\b(?:paid\s+to|sent\s+to|transferred\s+to)\s+(?!your\b|you\b|a\/c\b|acct\b)/i;
@@ -42,7 +45,8 @@ const BALANCE_TAIL_PATTERN =
 
 const AMOUNT_PATTERNS = [
   /(?:rs\.?|inr\.?|₹)[:\s]*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
-  /(?:credited|received|deposited|paid\s+you|sent\s+you|cr\.?)\s+(?:(?:by|with|of|for)\s+)?(?:rs\.?|inr\.?|₹)?[:\s]*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
+  /(?:credited|received|recd\.?|recvd\.?|deposited|paid\s+you|sent\s+you|cr\.?)\s+(?:(?:by|with|of|for)\s+)?(?:rs\.?|inr\.?|₹)?[:\s]*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
+  /(?:^|[\s:])([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)\s+(?:has\s+been\s+|is\s+)?(?:credited|deposited|received|recd\.?|cr\.?\s*(?:to|in|by))\b/i,
   /([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)\s*(?:rs\.?|inr\.?|rupees?|₹)/i,
 ];
 
@@ -100,24 +104,26 @@ export function verifyReceivedSms(
     return { status: 'rejected', reason: 'Paste or share a received bank or UPI SMS to verify.' };
   }
 
-  if (STRICT_OTP_KEYWORDS.test(text)) {
+  const coreText = text.replace(DISCLAIMER_TAIL_PATTERN, '').trim() || text;
+
+  if (STRICT_OTP_KEYWORDS.test(coreText)) {
     return {
       status: 'rejected',
       reason: 'OTP / verification SMS detected — not a received payment.',
     };
   }
 
-  if (HARD_DEBIT_KEYWORDS.test(text)) {
+  if (HARD_DEBIT_KEYWORDS.test(coreText)) {
     return {
       status: 'rejected',
       reason: 'This SMS is a DEBIT, failed transaction, or collect request — not a received credit.',
     };
   }
 
-  const hasCredit = CREDIT_KEYWORDS.test(text);
-  const hasSoftOutgoing = SOFT_OUTGOING_KEYWORDS.test(text);
+  const hasCredit = CREDIT_KEYWORDS.test(coreText);
+  const hasSoftOutgoing = SOFT_OUTGOING_KEYWORDS.test(coreText);
 
-  if (hasSoftOutgoing && !/\b(credited|received)\b/i.test(text)) {
+  if (hasSoftOutgoing && !/\b(credited|received|recd)\b/i.test(coreText)) {
     return {
       status: 'rejected',
       reason: 'This SMS is an outgoing payment, not a received credit.',

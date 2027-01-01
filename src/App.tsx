@@ -16,6 +16,7 @@ import {
   signInWithGoogleTokens,
   signOutMerchant,
 } from './lib/firebase';
+import firebaseConfig from '../firebase-applet-config.json';
 import {
   completeNewSellerRegistration,
   deletePayment,
@@ -52,6 +53,7 @@ import {
   addNativeAuthListener,
   addNativePaymentListener,
   addNativeSpeechFallbackListener,
+  consumeNativeCounterSpokenIds,
   consumePendingNativeAuth,
   drainPendingNativePayments,
   getNativeAlertStatus,
@@ -59,10 +61,14 @@ import {
   openNativeAppInfoSettings,
   openNativeGoogleAuth,
   openNotificationAccessSettings,
+  requestIgnoreBatteryOptimizations,
   requestNativeNotificationPermission,
   requestNativeSmsPermission,
   showAppValidityNotification,
+  startNativeCounterService,
+  stopNativeCounterService,
   syncNativeAlertConfig,
+  syncNativeCounterSeenIds,
   testNativeBackgroundVoice,
   type NativeAlertStatus,
   type NativeAuthCallbackPayload,
@@ -630,6 +636,7 @@ function ConsoleApp() {
             (device) => {
               if (cancelled) return;
               if (!device) {
+                void stopNativeCounterService();
                 void clearStaleCounterLink(uid);
                 voiceEngine.stop();
                 setCounterLink(null);
@@ -644,6 +651,7 @@ function ConsoleApp() {
             () => {
               // Permission error occurs immediately after owner revokes counterDevices/{uid}
               if (cancelled) return;
+              void stopNativeCounterService();
               void clearStaleCounterLink(uid);
               voiceEngine.stop();
               setCounterLink(null);
@@ -842,6 +850,7 @@ function ConsoleApp() {
   // Mirror seller voice settings & prepaid expiry into Android SharedPreferences for background TTS
   // Automatically pauses native background alerts on linked Counter Phones, expired plans, or blocked versions
   useEffect(() => {
+    if (!authReady || (user && !counterLinkResolved)) return;
     if (!user || isVersionBlocked || isCounterDevice) {
       void syncNativeAlertConfig({ enabled: false });
       return;
@@ -860,7 +869,102 @@ function ConsoleApp() {
       ),
       validUntilMs: effectiveProfile.subscriptionValidUntilMs,
     });
-  }, [user, effectiveProfile, speakerEnabled, isPrepaidLocked, isVersionBlocked, isCounterDevice, isOwner, subscriptionConfig.prepaidEnabled]);
+  }, [authReady, counterLinkResolved, user, effectiveProfile, speakerEnabled, isPrepaidLocked, isVersionBlocked, isCounterDevice, isOwner, subscriptionConfig.prepaidEnabled]);
+
+  // Keep linked Counter Phones announcing incoming UPI payments even when the phone is locked
+  useEffect(() => {
+    if (!nativeStatus.isNativeAndroid || !authReady || (user && !counterLinkResolved)) return;
+    const shouldRunCounterService = Boolean(
+      user &&
+        isCounterDevice &&
+        counterLink &&
+        effectiveProfile &&
+        speakerEnabled &&
+        !isPrepaidLocked &&
+        !isVersionBlocked
+    );
+
+    if (!shouldRunCounterService || !user || !counterLink || !effectiveProfile) {
+      void stopNativeCounterService();
+      return;
+    }
+
+    let cancelled = false;
+    const startService = async () => {
+      try {
+        const idToken = await user.getIdToken();
+        if (cancelled) return;
+        const refreshToken = (user as User & { refreshToken?: string }).refreshToken || '';
+        const started = await startNativeCounterService({
+          merchantId: counterLink.merchantId,
+          shopName: effectiveProfile.shopName,
+          idToken,
+          refreshToken,
+          firebaseApiKey: firebaseConfig.apiKey,
+          firebaseProjectId: firebaseConfig.projectId,
+          firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
+          language: effectiveProfile.language,
+          voiceRate: effectiveProfile.voiceRate,
+          voiceVolume: effectiveProfile.voiceVolume,
+          announcePayer: effectiveProfile.announcePayer,
+          announceMethod: effectiveProfile.announceMethod,
+          minAlertAmount: effectiveProfile.minAlertAmount,
+          prepaidEnforced: Boolean(!isOwner && subscriptionConfig.prepaidEnabled),
+          validUntilMs: effectiveProfile.subscriptionValidUntilMs,
+          seenIds: Array.from(announcedIdsRef.current),
+          seenIdsInitialized: !loadingPayments,
+        });
+        if (!cancelled && started) {
+          void refreshNativeStatus();
+        }
+      } catch {
+        // Ignore transient token fetch error; retries when deps update
+      }
+    };
+
+    void startService();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    nativeStatus.isNativeAndroid,
+    user,
+    isCounterDevice,
+    counterLink,
+    effectiveProfile,
+    speakerEnabled,
+    isPrepaidLocked,
+    isVersionBlocked,
+    isOwner,
+    subscriptionConfig.prepaidEnabled,
+    loadingPayments,
+    refreshNativeStatus,
+  ]);
+
+  // Keep native Counter Phone seen-ID list synced with WebView & suppress replay of locked-screen alerts
+  useEffect(() => {
+    if (!nativeStatus.isNativeAndroid || !isCounterDevice || !counterLink || loadingPayments) return;
+    const ids = new Set<string>(announcedIdsRef.current);
+    payments.forEach((p) => ids.add(p.id));
+    void syncNativeCounterSeenIds(Array.from(ids), true);
+  }, [nativeStatus.isNativeAndroid, isCounterDevice, counterLink, loadingPayments, payments]);
+
+  useEffect(() => {
+    if (!nativeStatus.isNativeAndroid || !isCounterDevice) return;
+    const syncSpokenOnResume = () => {
+      if (document.visibilityState !== 'visible') return;
+      void consumeNativeCounterSpokenIds().then((spokenIds) => {
+        spokenIds.forEach((id) => announcedIdsRef.current.add(id));
+      });
+    };
+    syncSpokenOnResume();
+    document.addEventListener('visibilitychange', syncSpokenOnResume);
+    window.addEventListener('focus', syncSpokenOnResume);
+    return () => {
+      document.removeEventListener('visibilitychange', syncSpokenOnResume);
+      window.removeEventListener('focus', syncSpokenOnResume);
+    };
+  }, [nativeStatus.isNativeAndroid, isCounterDevice]);
 
   // Show expiry popup ONCE per login session and send daily app notification during the 3-day pre-expiry window
   useEffect(() => {
@@ -1112,6 +1216,7 @@ function ConsoleApp() {
 
   const handleSignOut = async () => {
     voiceEngine.stop();
+    await stopNativeCounterService().catch(() => {});
     await syncNativeAlertConfig({ enabled: false }).catch(() => {});
     await drainPendingNativePayments().catch(() => {});
     await signOutMerchant();
@@ -1148,6 +1253,7 @@ function ConsoleApp() {
   const handleUnlinkCounterDevice = async () => {
     if (!uid || !counterLink) return;
     voiceEngine.stop();
+    await stopNativeCounterService().catch(() => {});
     await unlinkSelfAsCounterDevice(counterLink.merchantId, uid);
     setCounterLink(null);
     setProfile(null);
@@ -1838,6 +1944,13 @@ function ConsoleApp() {
               keepAwake={keepAwake}
               onToggleKeepAwake={handleToggleKeepAwake}
               wakeLockSupported={wakeLockSupported}
+              onRequestBatteryOptimization={async () => {
+                await requestIgnoreBatteryOptimizations();
+                window.setTimeout(() => {
+                  void refreshNativeStatus();
+                }, 600);
+              }}
+              onRefreshNativeStatus={refreshNativeStatus}
             />
           ) : resolvedNav === 'transactions' ? (
             <TransactionsView
