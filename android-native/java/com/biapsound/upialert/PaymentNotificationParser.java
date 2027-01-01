@@ -524,10 +524,111 @@ public final class PaymentNotificationParser {
         ) {
             return "";
         }
+        cleaned = formatPayerNameForSpeech(cleaned);
         if (cleaned.length() > 40) {
             return cleaned.substring(0, 40).trim();
         }
         return cleaned;
+    }
+
+    /**
+     * Normalizes payer names from bank SMS / UPI notifications (frequently sent in ALL CAPS
+     * like "ANANYA" or as VPA handles like "ananya.nair99@okaxis") into natural Title Case
+     * so Android TTS pronounces them as words ("Ananya") instead of spelling letter-by-letter.
+     */
+    public static String formatPayerNameForSpeech(String raw) {
+        if (raw == null) return "";
+        String value = raw.trim();
+        if (value.isEmpty()) return "";
+
+        boolean isVpa = value.contains("@");
+        if (isVpa) {
+            int atIdx = value.indexOf('@');
+            String handle = atIdx > 0 ? value.substring(0, atIdx) : "";
+            String handleLettersOnly = handle.replaceAll("[^\\p{L}]", "");
+            if (handleLettersOnly.length() < 2) {
+                return "";
+            }
+            value = handle;
+        }
+
+        // Replace separators often present in UPI IDs / bank SMS with spaces
+        value = value.replaceAll("[_\\-./]+", " ");
+        value = value.replaceAll("\\s+", " ").trim();
+        if (value.isEmpty()) return "";
+
+        String[] tokens = value.split(" ");
+        StringBuilder out = new StringBuilder();
+        for (String rawToken : tokens) {
+            if (rawToken == null || rawToken.isEmpty()) continue;
+
+            String token = rawToken.replaceAll("^[^\\p{L}\\p{M}\\p{N}]+|[^\\p{L}\\p{M}\\p{N}]+$", "");
+            if (token.isEmpty()) continue;
+
+            // Strip trailing digits glued onto a name token (e.g. "ANANYA9876" -> "ANANYA")
+            if (isVpa) {
+                String stripped = token.replaceAll("\\d+", "");
+                if (!stripped.isEmpty()) {
+                    token = stripped;
+                } else {
+                    continue;
+                }
+            } else if (token.matches("^[\\p{L}]{3,}\\d{2,}$")) {
+                token = token.replaceAll("\\d+$", "");
+            }
+
+            String normalizedToken = normalizeWordCasing(token);
+            if (normalizedToken.isEmpty()) continue;
+
+            if (out.length() > 0) {
+                out.append(' ');
+            }
+            out.append(normalizedToken);
+        }
+
+        return out.toString().trim();
+    }
+
+    private static String normalizeWordCasing(String word) {
+        int letterCount = 0;
+        boolean hasUpper = false;
+        boolean hasLower = false;
+
+        for (int i = 0; i < word.length(); i++) {
+            char c = word.charAt(i);
+            if (Character.isLetter(c)) {
+                letterCount++;
+                if (Character.isUpperCase(c)) {
+                    hasUpper = true;
+                } else if (Character.isLowerCase(c)) {
+                    hasLower = true;
+                }
+            }
+        }
+
+        // Preserve single-letter initials (e.g. "K") and non-cased scripts (Hindi/Tamil/etc.)
+        if (letterCount == 0 || (letterCount == 1 && hasUpper)) {
+            return word;
+        }
+
+        // Convert ALL-CAPS ("ANANYA") or all-lowercase ("ananya") to Title Case ("Ananya").
+        // Preserve intentional mixed case ("Ananya", "DeSouza", "McDonald").
+        if ((hasUpper && !hasLower) || (!hasUpper && hasLower)) {
+            String lower = word.toLowerCase(Locale.ROOT);
+            int firstLetterIdx = -1;
+            for (int i = 0; i < lower.length(); i++) {
+                if (Character.isLetter(lower.charAt(i))) {
+                    firstLetterIdx = i;
+                    break;
+                }
+            }
+            if (firstLetterIdx < 0) return lower;
+            return lower.substring(0, firstLetterIdx)
+                + Character.toUpperCase(lower.charAt(firstLetterIdx))
+                + lower.substring(firstLetterIdx + 1);
+        }
+
+        return word;
     }
 
     private static String resolveProvider(String packageName, String combined) {

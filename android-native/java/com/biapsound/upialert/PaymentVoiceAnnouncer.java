@@ -47,8 +47,18 @@ public final class PaymentVoiceAnnouncer {
 
     private PaymentVoiceAnnouncer() {}
 
+    public enum DedupAction {
+        ALLOW_ANNOUNCE,
+        SILENT_UTR_ONLY,
+        DROP_DUPLICATE
+    }
+
     public static synchronized boolean isDuplicate(PaymentNotificationParser.ParsedPayment payment) {
-        if (payment == null) return true;
+        return evaluateDuplicate(payment) != DedupAction.ALLOW_ANNOUNCE;
+    }
+
+    public static synchronized DedupAction evaluateDuplicate(PaymentNotificationParser.ParsedPayment payment) {
+        if (payment == null) return DedupAction.DROP_DUPLICATE;
         long now = System.currentTimeMillis();
 
         Iterator<Map.Entry<String, Long>> it = recentDedupMap.entrySet().iterator();
@@ -63,7 +73,7 @@ public final class PaymentVoiceAnnouncer {
         long keyWindow = payment.hasUtr ? DEDUP_UTR_WINDOW_MS : DEDUP_TEXT_WINDOW_MS;
         Long prevKey = recentDedupMap.get(payment.dedupKey);
         if (prevKey != null && (now - prevKey) < keyWindow) {
-            return true;
+            return DedupAction.DROP_DUPLICATE;
         }
 
         // 2. Cross-source dedup: if UPI app + Bank SMS both fire for the exact same rupee amount within 12s
@@ -73,13 +83,43 @@ public final class PaymentVoiceAnnouncer {
         Long prevSameSource = recentDedupMap.get(sourceKey);
         boolean sameSourceRecent = prevSameSource != null && (now - prevSameSource) < DEDUP_AMOUNT_WINDOW_MS;
         if (prevCross != null && (now - prevCross) < DEDUP_AMOUNT_WINDOW_MS && !sameSourceRecent) {
-            return true;
+            // If this second source (typically Bank SMS) carries a real 12-digit UTR that the first
+            // UPI app banner lacked, silently deliver the UTR to the app without speaking twice.
+            if (payment.hasUtr) {
+                recentDedupMap.put(payment.dedupKey, now);
+                recentDedupMap.put(sourceKey, now);
+                return DedupAction.SILENT_UTR_ONLY;
+            }
+            return DedupAction.DROP_DUPLICATE;
         }
 
         recentDedupMap.put(payment.dedupKey, now);
         recentDedupMap.put(crossSourceKey, now);
         recentDedupMap.put(sourceKey, now);
-        return false;
+        return DedupAction.ALLOW_ANNOUNCE;
+    }
+
+    /**
+     * Delivers a verified Bank SMS / UPI payment record (with UTR) silently to the WebView / pending
+     * queue without playing voice a second time. Used when a UPI app banner spoke first without a UTR
+     * and the Bank SMS arrives seconds later with the official 12-digit UTR.
+     */
+    public static void deliverSilently(
+        Context context,
+        PaymentNotificationParser.ParsedPayment payment,
+        long timestamp
+    ) {
+        if (context == null || payment == null) return;
+        Context appCtx = context.getApplicationContext();
+        SharedPreferences prefs = appCtx.getSharedPreferences(
+            PaymentNotificationListenerService.PREFS_NAME,
+            Context.MODE_PRIVATE
+        );
+        JSONObject payload = toJson(payment, timestamp, true);
+        boolean deliveredLive = PaymentAlertPlugin.emitLivePayment(payload);
+        if (!deliveredLive) {
+            enqueuePendingPayment(prefs, payload);
+        }
     }
 
     public static void announceAndDeliver(

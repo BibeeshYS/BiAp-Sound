@@ -14,13 +14,16 @@ import {
   Check,
   Plus,
   Ban,
+  Smartphone,
 } from 'lucide-react';
 import {
+  DEFAULT_PLAY_STORE_URL,
   VALIDATION,
   formatDateAndTime,
   formatValidityDate,
   getRemainingValidityDays,
   hasActiveValidity,
+  type AppVersionConfig,
   type MerchantProfile,
   type RechargeRequest,
   type SubscriptionConfig,
@@ -30,6 +33,7 @@ import {
   ownerGrantSellerValidity,
   ownerRevokeSellerValidity,
   rejectRechargeRequest,
+  saveAppVersionConfig,
   saveSubscriptionConfig,
   subscribeToAllMerchants,
   subscribeToAllRechargeRequests,
@@ -38,11 +42,20 @@ import {
 interface OwnerAdminViewProps {
   ownerEmail: string;
   config: SubscriptionConfig;
+  versionConfig: AppVersionConfig;
+  installedVersionCode: number;
+  installedVersionName: string;
 }
 
-type OwnerTab = 'sellers' | 'requests' | 'config';
+type OwnerTab = 'sellers' | 'requests' | 'config' | 'version';
 
-export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
+export function OwnerAdminView({
+  ownerEmail,
+  config,
+  versionConfig,
+  installedVersionCode,
+  installedVersionName,
+}: OwnerAdminViewProps) {
   const [activeTab, setActiveTab] = useState<OwnerTab>('sellers');
   const [merchants, setMerchants] = useState<MerchantProfile[]>([]);
   const [requests, setRequests] = useState<RechargeRequest[]>([]);
@@ -57,6 +70,7 @@ export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
   // Config form state
   const [prepaidEnabled, setPrepaidEnabled] = useState(config.prepaidEnabled);
   const [upiPaymentEnabled, setUpiPaymentEnabled] = useState(config.upiPaymentEnabled);
+  const [autoApproveUtrEnabled, setAutoApproveUtrEnabled] = useState(config.autoApproveUtrEnabled);
   const [billingUpiId, setBillingUpiId] = useState(config.billingUpiId);
   const [billingPayeeName, setBillingPayeeName] = useState(config.billingPayeeName);
   const [billingNote, setBillingNote] = useState(config.billingNote);
@@ -67,9 +81,18 @@ export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
   const [savingConfig, setSavingConfig] = useState(false);
   const [previewQrUrl, setPreviewQrUrl] = useState('');
 
+  // App Version control form state
+  const [enforceMinVersion, setEnforceMinVersion] = useState(versionConfig.enforceMinVersion);
+  const [minVersionCode, setMinVersionCode] = useState(String(versionConfig.minVersionCode));
+  const [latestVersionName, setLatestVersionName] = useState(versionConfig.latestVersionName);
+  const [updateUrl, setUpdateUrl] = useState(versionConfig.updateUrl);
+  const [updateMessage, setUpdateMessage] = useState(versionConfig.updateMessage);
+  const [savingVersion, setSavingVersion] = useState(false);
+
   useEffect(() => {
     setPrepaidEnabled(config.prepaidEnabled);
     setUpiPaymentEnabled(config.upiPaymentEnabled);
+    setAutoApproveUtrEnabled(config.autoApproveUtrEnabled);
     setBillingUpiId(config.billingUpiId);
     setBillingPayeeName(config.billingPayeeName);
     setBillingNote(config.billingNote);
@@ -78,6 +101,14 @@ export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
     setPlan90Days(String(config.plan90Days));
     setPlan90Price(String(config.plan90Price));
   }, [config]);
+
+  useEffect(() => {
+    setEnforceMinVersion(versionConfig.enforceMinVersion);
+    setMinVersionCode(String(versionConfig.minVersionCode));
+    setLatestVersionName(versionConfig.latestVersionName);
+    setUpdateUrl(versionConfig.updateUrl);
+    setUpdateMessage(versionConfig.updateMessage);
+  }, [versionConfig]);
 
   useEffect(() => {
     let loadedMerchants = false;
@@ -249,6 +280,7 @@ export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
       await saveSubscriptionConfig({
         prepaidEnabled,
         upiPaymentEnabled,
+        autoApproveUtrEnabled,
         billingUpiId,
         billingPayeeName,
         billingNote,
@@ -262,6 +294,31 @@ export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
       setActionError(err instanceof Error ? err.message : 'Unable to save service settings.');
     } finally {
       setSavingConfig(false);
+    }
+  };
+
+  const handleSaveVersionConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingVersion(true);
+    setActionError(null);
+    try {
+      const parsedMin = Math.floor(Number(minVersionCode) || 1);
+      await saveAppVersionConfig({
+        enforceMinVersion,
+        minVersionCode: parsedMin,
+        latestVersionName,
+        updateUrl,
+        updateMessage,
+      });
+      flashNotice(
+        enforceMinVersion
+          ? `Version policy saved. Builds older than ${parsedMin} will now be blocked until updated.`
+          : 'Version policy saved (force update enforcement is currently OFF).'
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to save app version policy.');
+    } finally {
+      setSavingVersion(false);
     }
   };
 
@@ -297,6 +354,11 @@ export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
               UPI Pay:{' '}
               <strong className={config.upiPaymentEnabled ? 'text-emerald-700' : 'text-amber-700'}>
                 {config.upiPaymentEnabled ? 'Enabled' : 'Disabled'}
+              </strong>
+              {' · '}
+              Auto-UTR:{' '}
+              <strong className={config.autoApproveUtrEnabled ? 'text-emerald-700' : 'text-slate-600'}>
+                {config.autoApproveUtrEnabled ? 'ON' : 'OFF'}
               </strong>
             </span>
           </div>
@@ -371,6 +433,19 @@ export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
         >
           <SlidersHorizontal className="w-4 h-4" />
           <span>Plans &amp; UPI Config</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('version')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+            activeTab === 'version'
+              ? 'border-emerald-600 text-slate-900'
+              : 'border-transparent text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          <Smartphone className="w-4 h-4" />
+          <span>App Version</span>
         </button>
       </div>
 
@@ -683,6 +758,23 @@ export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
                   </span>
                 </span>
               </label>
+
+              <label className="flex items-start gap-3 p-4 rounded-xl border border-emerald-200 bg-emerald-50/40 sm:col-span-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoApproveUtrEnabled}
+                  onChange={(e) => setAutoApproveUtrEnabled(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
+                />
+                <span>
+                  <span className="block text-sm font-semibold text-slate-900">
+                    Auto-Approve Matching UTR from Owner Phone (Instant Activation)
+                  </span>
+                  <span className="block text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    When signed in on your Owner phone with Bank SMS enabled, BiAp Sound automatically verifies each seller&apos;s submitted 12-digit UTR against your received credits from the last 24 hours (exact UTR, full plan amount, one-time use) and approves immediately—whether your bank SMS arrives before or after the seller submits the UTR.
+                  </span>
+                </span>
+              </label>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-12 gap-5 pt-2">
@@ -697,11 +789,14 @@ export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
                   <input
                     id="owner-billing-upi"
                     type="text"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     maxLength={VALIDATION.UPI_ID_MAX}
                     value={billingUpiId}
-                    onChange={(e) => setBillingUpiId(e.target.value)}
+                    onChange={(e) => setBillingUpiId(e.target.value.toLowerCase())}
                     placeholder="e.g. biapsound@okaxis or 9876543210@ybl"
-                    className="w-full px-3.5 py-2.5 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                    className="w-full px-3.5 py-2.5 font-mono text-sm lowercase text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
                   />
                 </div>
 
@@ -857,6 +952,161 @@ export function OwnerAdminView({ ownerEmail, config }: OwnerAdminViewProps) {
               >
                 <Save className="w-4 h-4 shrink-0" />
                 <span>{savingConfig ? 'Saving...' : 'Save Service & UPI Settings'}</span>
+              </button>
+            </div>
+          </section>
+        </form>
+      )}
+
+      {/* TAB 4: APP VERSION CONTROL & FORCE UPDATE */}
+      {activeTab === 'version' && (
+        <form onSubmit={handleSaveVersionConfig} className="space-y-6">
+          <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  App Version Control &amp; Force Update
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Block older installed app versions automatically whenever you publish a new release.
+                </p>
+              </div>
+              <div className="text-xs font-mono text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
+                This device: <strong className="text-slate-900">v{installedVersionName}</strong> (Build {installedVersionCode})
+              </div>
+            </div>
+
+            {enforceMinVersion && Number(minVersionCode) > installedVersionCode && (
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <span>
+                  Minimum required build (<strong>{minVersionCode}</strong>) is higher than this device&apos;s build ({installedVersionCode}). Sellers on older builds are blocked and prompted to update; your Owner account remains unlocked so you can always manage settings.
+                </span>
+              </div>
+            )}
+
+            <label className="flex items-start gap-3 p-4 rounded-xl border border-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={enforceMinVersion}
+                onChange={(e) => setEnforceMinVersion(e.target.checked)}
+                className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
+              />
+              <span>
+                <span className="block text-sm font-semibold text-slate-900">
+                  Block Older App Versions (Force Update)
+                </span>
+                <span className="block text-xs text-slate-500 mt-0.5">
+                  When enabled, any seller running a build number lower than the minimum required build is locked on the Update Required screen and background voice alerts are paused until they update.
+                </span>
+              </span>
+            </label>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label
+                  htmlFor="min-version-code"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Minimum Required Build Number (versionCode)
+                </label>
+                <input
+                  id="min-version-code"
+                  type="number"
+                  min={VALIDATION.VERSION_CODE_MIN}
+                  max={VALIDATION.VERSION_CODE_MAX}
+                  required
+                  value={minVersionCode}
+                  onChange={(e) => setMinVersionCode(e.target.value)}
+                  className="w-full px-3.5 py-2.5 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Example: set to <span className="font-mono">2</span> after releasing Build 2 so Build 1 stops working.
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="latest-version-name"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Latest Version Label (versionName)
+                </label>
+                <input
+                  id="latest-version-name"
+                  type="text"
+                  required
+                  maxLength={VALIDATION.VERSION_NAME_MAX}
+                  value={latestVersionName}
+                  onChange={(e) => setLatestVersionName(e.target.value)}
+                  placeholder="e.g. 1.0.1 or 1.1.0"
+                  className="w-full px-3.5 py-2.5 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Shown to sellers on the Update Required screen.
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="update-store-url"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                Update Download Link (Google Play Store or HTTPS APK URL)
+              </label>
+              <input
+                id="update-store-url"
+                type="url"
+                maxLength={VALIDATION.UPDATE_URL_MAX}
+                value={updateUrl}
+                onChange={(e) => setUpdateUrl(e.target.value)}
+                placeholder={DEFAULT_PLAY_STORE_URL}
+                className="w-full px-3.5 py-2.5 font-mono text-xs text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="update-prompt-msg"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                Message Shown on Update Required Screen
+              </label>
+              <textarea
+                id="update-prompt-msg"
+                rows={2}
+                maxLength={VALIDATION.UPDATE_MESSAGE_MAX}
+                value={updateMessage}
+                onChange={(e) => setUpdateMessage(e.target.value)}
+                placeholder="A newer version of BiAp Sound is available. Please update to continue receiving UPI voice alerts."
+                className="w-full px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs text-slate-600">
+              <p className="font-semibold text-slate-900">How to release a mandatory update:</p>
+              <ol className="list-decimal pl-4 space-y-1">
+                <li>
+                  Increment <span className="font-mono text-slate-800">versionCode</span> (e.g. <span className="font-mono">1 → 2</span>) and <span className="font-mono text-slate-800">versionName</span> in <span className="font-mono text-slate-800">app-version.json</span> before running your Android build.
+                </li>
+                <li>
+                  Publish the new AAB/APK on Google Play Store (or your download link).
+                </li>
+                <li>
+                  Update <strong>Minimum Required Build Number</strong> above to <span className="font-mono">2</span> and save—older apps lock immediately.
+                </li>
+              </ol>
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="submit"
+                disabled={savingVersion}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 disabled:opacity-60 transition-colors cursor-pointer min-h-[44px]"
+              >
+                <Save className="w-4 h-4 shrink-0" />
+                <span>{savingVersion ? 'Saving...' : 'Save Version Policy'}</span>
               </button>
             </div>
           </section>

@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -10,6 +11,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
@@ -18,6 +20,8 @@ import {
   FREE_TRIAL_DAYS,
   FREE_TRIAL_PLAN_LABEL,
   VALIDATION,
+  normalizeUpiId,
+  toUpiRegistryKey,
   type CreatePaymentInput,
   type MerchantProfile,
   type PaymentRecord,
@@ -39,9 +43,54 @@ function generateReverseChronoId(): string {
 }
 
 export function generateReferenceId(method: 'upi' | 'card'): string {
-  const prefix = method === 'upi' ? 'UTR' : 'RRN';
+  const prefix = method === 'upi' ? 'AUTO_UPI_' : 'AUTO_CARD_';
   const digits = `${Date.now().toString().slice(-8)}${Math.floor(1000 + Math.random() * 9000)}`;
   return `${prefix}${digits}`;
+}
+
+/**
+ * Determines whether a reference ID is a real bank/UPI UTR (not a synthetic fallback ID)
+ * and builds the deterministic Firestore document ID (`utr_<NORMALIZED_UTR>`) so two devices
+ * or sources can never create duplicate transactions for the same UTR.
+ */
+export function buildDeterministicPaymentId(
+  rawReferenceId: string | undefined,
+  method: 'upi' | 'card'
+): {
+  paymentId: string;
+  referenceId: string;
+  hasRealUtr: boolean;
+} {
+  const cleaned = (rawReferenceId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, VALIDATION.REFERENCE_ID_MAX);
+
+  const upperCleaned = cleaned.toUpperCase();
+  const isSynthetic =
+    !cleaned ||
+    cleaned.length < 8 ||
+    upperCleaned.startsWith('AUTO') ||
+    upperCleaned.startsWith('VER');
+
+  if (!isSynthetic) {
+    const normalizedKey = upperCleaned.replace(/[^A-Z0-9]/g, '');
+    if (normalizedKey.length >= 8) {
+      return {
+        paymentId: `utr_${normalizedKey}`.slice(0, 128),
+        referenceId: cleaned,
+        hasRealUtr: true,
+      };
+    }
+  }
+
+  const fallbackRef =
+    cleaned.length >= VALIDATION.REFERENCE_ID_MIN ? cleaned : generateReferenceId(method);
+  return {
+    paymentId: generateReverseChronoId(),
+    referenceId: fallbackRef,
+    hasRealUtr: false,
+  };
 }
 
 export function normalizeMobileNumber(raw: string): string {
@@ -94,6 +143,101 @@ export function normalizeProfile(raw: Partial<MerchantProfile>, uid: string): Me
     createdAt: raw.createdAt ?? null,
     updatedAt: raw.updatedAt ?? null,
   };
+}
+
+export function buildCounterStateWritePayload(
+  merchantId: string,
+  profile: Pick<
+    MerchantProfile,
+    | 'shopName'
+    | 'upiId'
+    | 'currency'
+    | 'language'
+    | 'voiceRate'
+    | 'voiceVolume'
+    | 'chimeStyle'
+    | 'announcePayer'
+    | 'announceMethod'
+    | 'minAlertAmount'
+    | 'subscriptionStatus'
+    | 'subscriptionValidUntilMs'
+    | 'subscriptionPlanLabel'
+  >
+): Record<string, unknown> {
+  return {
+    merchantId,
+    shopName: (profile.shopName || 'My Shop').trim().slice(0, VALIDATION.SHOP_NAME_MAX) || 'My Shop',
+    upiId: normalizeUpiId(profile.upiId || '').slice(0, VALIDATION.UPI_ID_MAX),
+    currency: profile.currency || 'INR',
+    language: profile.language || 'en-IN',
+    voiceRate: Number(clamp(profile.voiceRate || 1.0, VALIDATION.VOICE_RATE_MIN, VALIDATION.VOICE_RATE_MAX).toFixed(2)),
+    voiceVolume: Number(clamp(profile.voiceVolume ?? 1.0, 0, 1).toFixed(2)),
+    chimeStyle: profile.chimeStyle || 'classic',
+    announcePayer: Boolean(profile.announcePayer),
+    announceMethod: Boolean(profile.announceMethod),
+    minAlertAmount: Math.round(clamp(profile.minAlertAmount || 0, 0, VALIDATION.MIN_ALERT_MAX)),
+    subscriptionStatus: profile.subscriptionStatus || 'inactive',
+    subscriptionValidUntilMs: Math.max(0, Number(profile.subscriptionValidUntilMs) || 0),
+    subscriptionPlanLabel: (profile.subscriptionPlanLabel || '').slice(0, VALIDATION.PLAN_LABEL_MAX),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+export async function checkUpiIdAvailability(
+  upiId: string,
+  currentUid: string
+): Promise<{ available: boolean; ownedBySelf: boolean; existingShopName?: string }> {
+  const normalized = normalizeUpiId(upiId).slice(0, VALIDATION.UPI_ID_MAX);
+  if (!normalized || !VALIDATION.UPI_ID_REGEX.test(normalized)) {
+    return { available: false, ownedBySelf: false };
+  }
+  const key = toUpiRegistryKey(normalized);
+  try {
+    const snap = await getDoc(doc(db, 'upiRegistry', key));
+    if (!snap.exists()) {
+      return { available: true, ownedBySelf: false };
+    }
+    const data = snap.data() as { ownerUid?: string; shopName?: string };
+    if (data.ownerUid === currentUid) {
+      return { available: true, ownedBySelf: true, existingShopName: data.shopName };
+    }
+    return { available: false, ownedBySelf: false, existingShopName: data.shopName };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `upiRegistry/${key}`);
+  }
+}
+
+/**
+ * Ensures already-registered sellers have their UPI uniqueness lock in /upiRegistry
+ * and their non-PII /counterState/live mirror populated for linked counter phones.
+ */
+export async function syncLegacyUpiAndCounterState(
+  uid: string,
+  profile: MerchantProfile
+): Promise<void> {
+  if (!profile.registrationComplete || !profile.upiId) return;
+  const normalizedUpi = normalizeUpiId(profile.upiId);
+  if (!normalizedUpi || !VALIDATION.UPI_ID_REGEX.test(normalizedUpi)) return;
+
+  try {
+    const upiKey = toUpiRegistryKey(normalizedUpi);
+    const upiRef = doc(db, 'upiRegistry', upiKey);
+    const upiSnap = await getDoc(upiRef);
+    if (!upiSnap.exists()) {
+      await setDoc(upiRef, {
+        upiId: normalizedUpi,
+        ownerUid: uid,
+        shopName: profile.shopName.trim().slice(0, VALIDATION.SHOP_NAME_MAX) || 'My Shop',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const stateRef = doc(db, 'merchants', uid, 'counterState', 'live');
+    await setDoc(stateRef, buildCounterStateWritePayload(uid, profile));
+  } catch {
+    // Non-blocking background sync for legacy accounts
+  }
 }
 
 export function createDefaultProfileData(
@@ -212,12 +356,14 @@ export async function updateMerchantProfile(
     sanitized.mobileNumber = normalized;
   }
 
+  let normalizedNextUpi: string | null = null;
   if (typeof updates.upiId === 'string') {
-    const trimmed = updates.upiId.trim().slice(0, VALIDATION.UPI_ID_MAX);
+    const trimmed = normalizeUpiId(updates.upiId).slice(0, VALIDATION.UPI_ID_MAX);
     if (trimmed && !VALIDATION.UPI_ID_REGEX.test(trimmed)) {
       throw new Error('Enter a valid UPI ID such as shopname@okaxis or 9876543210@ybl.');
     }
     sanitized.upiId = trimmed;
+    normalizedNextUpi = trimmed;
   }
 
   if (typeof updates.registrationComplete === 'boolean') {
@@ -242,8 +388,92 @@ export async function updateMerchantProfile(
   }
 
   try {
-    await updateDoc(ref, sanitized);
+    const currentSnap = await getDoc(ref);
+    if (!currentSnap.exists()) {
+      await updateDoc(ref, sanitized);
+      return;
+    }
+
+    const existing = normalizeProfile(currentSnap.data() as Partial<MerchantProfile>, uid);
+    const oldNormalizedUpi = normalizeUpiId(existing.upiId);
+    const finalUpi = normalizedNextUpi !== null ? normalizedNextUpi : oldNormalizedUpi;
+    const upiChanged = normalizedNextUpi !== null && normalizedNextUpi !== oldNormalizedUpi;
+
+    const batch = writeBatch(db);
+
+    if (upiChanged && finalUpi) {
+      const avail = await checkUpiIdAvailability(finalUpi, uid);
+      if (!avail.available) {
+        throw new Error(
+          'This UPI ID is already registered to another BiAp Sound account. To add a counter phone for an existing UPI ID, use a 6-digit Counter Pairing Code.'
+        );
+      }
+      const newKey = toUpiRegistryKey(finalUpi);
+      const newUpiRef = doc(db, 'upiRegistry', newKey);
+      const shopLabel = (typeof sanitized.shopName === 'string' ? sanitized.shopName : existing.shopName)
+        .trim()
+        .slice(0, VALIDATION.SHOP_NAME_MAX) || 'My Shop';
+      if (avail.ownedBySelf) {
+        batch.update(newUpiRef, {
+          shopName: shopLabel,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(newUpiRef, {
+          upiId: finalUpi,
+          ownerUid: uid,
+          shopName: shopLabel,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (oldNormalizedUpi) {
+        const oldKey = toUpiRegistryKey(oldNormalizedUpi);
+        if (oldKey !== newKey) {
+          const oldSnap = await getDoc(doc(db, 'upiRegistry', oldKey));
+          if (oldSnap.exists() && (oldSnap.data() as { ownerUid?: string }).ownerUid === uid) {
+            batch.delete(doc(db, 'upiRegistry', oldKey));
+          }
+        }
+      }
+    } else if (finalUpi && typeof sanitized.shopName === 'string' && sanitized.shopName !== existing.shopName) {
+      const key = toUpiRegistryKey(finalUpi);
+      const regSnap = await getDoc(doc(db, 'upiRegistry', key));
+      if (regSnap.exists() && (regSnap.data() as { ownerUid?: string }).ownerUid === uid) {
+        batch.update(doc(db, 'upiRegistry', key), {
+          shopName: sanitized.shopName,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    batch.update(ref, sanitized);
+
+    const mergedProfile: MerchantProfile = {
+      ...existing,
+      shopName: typeof sanitized.shopName === 'string' ? sanitized.shopName : existing.shopName,
+      upiId: finalUpi,
+      currency: (sanitized.currency as MerchantProfile['currency']) || existing.currency,
+      language: (sanitized.language as MerchantProfile['language']) || existing.language,
+      voiceRate: typeof sanitized.voiceRate === 'number' ? sanitized.voiceRate : existing.voiceRate,
+      voiceVolume: typeof sanitized.voiceVolume === 'number' ? sanitized.voiceVolume : existing.voiceVolume,
+      chimeStyle: (sanitized.chimeStyle as MerchantProfile['chimeStyle']) || existing.chimeStyle,
+      announcePayer:
+        typeof sanitized.announcePayer === 'boolean' ? sanitized.announcePayer : existing.announcePayer,
+      announceMethod:
+        typeof sanitized.announceMethod === 'boolean' ? sanitized.announceMethod : existing.announceMethod,
+      minAlertAmount:
+        typeof sanitized.minAlertAmount === 'number' ? sanitized.minAlertAmount : existing.minAlertAmount,
+    };
+
+    const stateRef = doc(db, 'merchants', uid, 'counterState', 'live');
+    batch.set(stateRef, buildCounterStateWritePayload(uid, mergedProfile));
+
+    await batch.commit();
   } catch (error) {
+    if (error instanceof Error && error.message.includes('already registered')) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -270,9 +500,16 @@ export async function completeNewSellerRegistration(
     throw new Error('Enter a valid 10 to 15 digit mobile number.');
   }
 
-  const trimmedUpi = data.upiId.trim().slice(0, VALIDATION.UPI_ID_MAX);
+  const trimmedUpi = normalizeUpiId(data.upiId).slice(0, VALIDATION.UPI_ID_MAX);
   if (!trimmedUpi || !VALIDATION.UPI_ID_REGEX.test(trimmedUpi)) {
     throw new Error('Enter a valid UPI ID such as shopname@okaxis or 9876543210@ybl.');
+  }
+
+  const availability = await checkUpiIdAvailability(trimmedUpi, uid);
+  if (!availability.available) {
+    throw new Error(
+      'This UPI ID is already registered to another BiAp Sound account. If you are setting up a shop counter phone, tap "Link as Counter Phone" and enter the 6-digit code from the shop owner.'
+    );
   }
 
   try {
@@ -298,14 +535,58 @@ export async function completeNewSellerRegistration(
     };
 
     let trialValidUntilMs = existing?.subscriptionValidUntilMs ?? 0;
+    let nextSubStatus: MerchantProfile['subscriptionStatus'] = existing?.subscriptionStatus ?? 'inactive';
+    let nextSubLabel = existing?.subscriptionPlanLabel ?? '';
     if (eligibleForFreeTrial) {
       trialValidUntilMs = Date.now() + FREE_TRIAL_DAYS * DAY_MS;
-      payload.subscriptionStatus = 'active';
+      nextSubStatus = 'active';
+      nextSubLabel = FREE_TRIAL_PLAN_LABEL;
+      payload.subscriptionStatus = nextSubStatus;
       payload.subscriptionValidUntilMs = trialValidUntilMs;
-      payload.subscriptionPlanLabel = FREE_TRIAL_PLAN_LABEL;
+      payload.subscriptionPlanLabel = nextSubLabel;
     }
 
-    await updateDoc(ref, payload);
+    const upiKey = toUpiRegistryKey(trimmedUpi);
+    const upiRef = doc(db, 'upiRegistry', upiKey);
+    const stateRef = doc(db, 'merchants', uid, 'counterState', 'live');
+
+    const batch = writeBatch(db);
+    if (availability.ownedBySelf) {
+      batch.update(upiRef, {
+        shopName: trimmedShop,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(upiRef, {
+        upiId: trimmedUpi,
+        ownerUid: uid,
+        shopName: trimmedShop,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.update(ref, payload);
+    batch.set(
+      stateRef,
+      buildCounterStateWritePayload(uid, {
+        shopName: trimmedShop,
+        upiId: trimmedUpi,
+        currency: 'INR',
+        language: data.language,
+        voiceRate: existing?.voiceRate ?? 1.0,
+        voiceVolume: existing?.voiceVolume ?? 1.0,
+        chimeStyle: existing?.chimeStyle ?? 'classic',
+        announcePayer: existing?.announcePayer ?? true,
+        announceMethod: existing?.announceMethod ?? true,
+        minAlertAmount: existing?.minAlertAmount ?? 0,
+        subscriptionStatus: nextSubStatus,
+        subscriptionValidUntilMs: trialValidUntilMs,
+        subscriptionPlanLabel: nextSubLabel,
+      })
+    );
+
+    await batch.commit();
     return {
       trialGranted: eligibleForFreeTrial,
       validUntilMs: trialValidUntilMs,
@@ -316,9 +597,6 @@ export async function completeNewSellerRegistration(
 }
 
 export async function recordPayment(uid: string, input: CreatePaymentInput): Promise<string> {
-  const paymentId = generateReverseChronoId();
-  const path = `merchants/${uid}/payments/${paymentId}`;
-
   const amount = Math.round(Number(input.amount) * 100) / 100;
   if (!Number.isFinite(amount) || amount <= 0 || amount > VALIDATION.AMOUNT_MAX) {
     throw new Error('Amount must be greater than 0 and up to 10,000,000.');
@@ -330,15 +608,76 @@ export async function recordPayment(uid: string, input: CreatePaymentInput): Pro
   const payerName = input.payerName.trim().slice(0, VALIDATION.PAYER_NAME_MAX);
   const rawLast4 = input.method === 'card' ? input.cardLast4.replace(/\D/g, '').slice(0, 4) : '';
   const cardLast4 = rawLast4.length === 4 ? rawLast4 : '';
-  const rawRef = (input.referenceId || generateReferenceId(input.method))
-    .replace(/[^a-zA-Z0-9_-]/g, '')
-    .slice(0, VALIDATION.REFERENCE_ID_MAX);
-  const referenceId =
-    rawRef.length >= VALIDATION.REFERENCE_ID_MIN ? rawRef : generateReferenceId(input.method);
+  const { paymentId, referenceId, hasRealUtr } = buildDeterministicPaymentId(
+    input.referenceId,
+    input.method
+  );
   const note = input.note.trim().slice(0, VALIDATION.NOTE_MAX);
 
+  const path = `merchants/${uid}/payments/${paymentId}`;
   const ref = doc(db, 'merchants', uid, 'payments', paymentId);
+
   try {
+    // 1. UTR-based deduplication: if this exact UTR was already recorded, do not create a duplicate
+    if (hasRealUtr) {
+      const existingSnap = await getDoc(ref);
+      if (existingSnap.exists()) {
+        return paymentId;
+      }
+
+      // 2. If a temporary no-UTR banner (e.g. GPay notification) arrived seconds earlier for the
+      //    exact same amount, replace it cleanly with the canonical UTR-keyed doc so both Owner
+      //    and Counter phones see strictly ONE transaction with the official UTR.
+      let replacedRecentTempDocId: string | null = null;
+      try {
+        const recentQ = query(
+          collection(db, 'merchants', uid, 'payments'),
+          where('ownerId', '==', uid),
+          where('amount', '==', amount),
+          limit(5)
+        );
+        const recentSnaps = await getDocs(recentQ);
+        const nowMs = Date.now();
+        for (const d of recentSnaps.docs) {
+          const data = d.data() as Partial<PaymentRecord>;
+          const createdMs = data.createdAt ? data.createdAt.toMillis() : 0;
+          const isTempAuto =
+            d.id.startsWith('p_') &&
+            typeof data.referenceId === 'string' &&
+            data.referenceId.toUpperCase().startsWith('AUTO_');
+          if (isTempAuto && createdMs > 0 && nowMs - createdMs <= 90_000) {
+            replacedRecentTempDocId = d.id;
+            break;
+          }
+        }
+      } catch {
+        // Proceed with standard UTR creation if lookup fails
+      }
+
+      if (replacedRecentTempDocId) {
+        const batch = writeBatch(db);
+        batch.delete(doc(db, 'merchants', uid, 'payments', replacedRecentTempDocId));
+        batch.set(ref, {
+          merchantId: uid,
+          ownerId: uid,
+          amount,
+          currency: input.currency,
+          method: input.method,
+          provider,
+          payerName,
+          cardLast4,
+          referenceId,
+          note,
+          status: 'received',
+          announced: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+        return paymentId;
+      }
+    }
+
     await setDoc(ref, {
       merchantId: uid,
       ownerId: uid,
@@ -437,14 +776,14 @@ export function subscribeToMerchantProfile(
 }
 
 export function subscribeToPayments(
-  uid: string,
+  merchantId: string,
   onData: (payments: PaymentRecord[], addedIds: string[], isInitial: boolean) => void,
   onError: (err: Error) => void
 ): Unsubscribe {
-  const path = `merchants/${uid}/payments`;
+  const path = `merchants/${merchantId}/payments`;
   const q = query(
-    collection(db, 'merchants', uid, 'payments'),
-    where('ownerId', '==', uid),
+    collection(db, 'merchants', merchantId, 'payments'),
+    where('ownerId', '==', merchantId),
     limit(150)
   );
   let isInitial = true;

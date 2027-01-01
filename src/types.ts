@@ -1,10 +1,15 @@
 import type { Timestamp } from 'firebase/firestore';
+import appVersionManifest from '../app-version.json';
 
 export const OWNER_ADMIN_EMAIL = 'bibeeshys@gmail.com';
 export const FREE_TRIAL_DAYS = 15;
 export const FREE_TRIAL_PLAN_LABEL = '15 Days Free Trial';
 export const EXPIRY_REMINDER_DAYS = 3;
 export const DAY_MS = 86_400_000;
+export const APP_VERSION_CODE: number = Number(appVersionManifest.versionCode) || 1;
+export const APP_VERSION_NAME: string = String(appVersionManifest.versionName || '1.0.0');
+export const DEFAULT_PLAY_STORE_URL =
+  'https://play.google.com/store/apps/details?id=com.biapsound.upialert';
 
 export type CurrencyCode = 'INR' | 'USD' | 'GBP' | 'EUR';
 
@@ -58,6 +63,7 @@ export interface MerchantProfile {
 export interface SubscriptionConfig {
   prepaidEnabled: boolean;
   upiPaymentEnabled: boolean;
+  autoApproveUtrEnabled: boolean;
   billingUpiId: string;
   billingPayeeName: string;
   billingNote: string;
@@ -71,6 +77,7 @@ export interface SubscriptionConfig {
 export const DEFAULT_SUBSCRIPTION_CONFIG: Omit<SubscriptionConfig, 'updatedAt'> = {
   prepaidEnabled: true,
   upiPaymentEnabled: false,
+  autoApproveUtrEnabled: true,
   billingUpiId: '',
   billingPayeeName: 'BiAp Sound Prepaid',
   billingNote: 'Pay via UPI and submit your 12-digit UTR reference to activate your validity.',
@@ -78,6 +85,24 @@ export const DEFAULT_SUBSCRIPTION_CONFIG: Omit<SubscriptionConfig, 'updatedAt'> 
   plan30Price: 99,
   plan90Days: 90,
   plan90Price: 249,
+};
+
+export interface AppVersionConfig {
+  enforceMinVersion: boolean;
+  minVersionCode: number;
+  latestVersionName: string;
+  updateUrl: string;
+  updateMessage: string;
+  updatedAt?: Timestamp | null;
+}
+
+export const DEFAULT_APP_VERSION_CONFIG: Omit<AppVersionConfig, 'updatedAt'> = {
+  enforceMinVersion: true,
+  minVersionCode: APP_VERSION_CODE,
+  latestVersionName: APP_VERSION_NAME,
+  updateUrl: DEFAULT_PLAY_STORE_URL,
+  updateMessage:
+    'A newer version of BiAp Sound is available with important payment and voice updates. Please update the app to continue.',
 };
 
 export interface RechargeRequest {
@@ -94,6 +119,61 @@ export interface RechargeRequest {
   status: RechargeRequestStatus;
   adminNote: string;
   reviewedBy: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export const COUNTER_PAIRING_TTL_MS = 5 * 60 * 1000;
+export const MAX_COUNTER_DEVICES = 3;
+
+export interface CounterState {
+  merchantId: string;
+  shopName: string;
+  upiId: string;
+  currency: CurrencyCode;
+  language: VoiceLanguageCode;
+  voiceRate: number;
+  voiceVolume: number;
+  chimeStyle: ChimeStyle;
+  announcePayer: boolean;
+  announceMethod: boolean;
+  minAlertAmount: number;
+  subscriptionStatus: SubscriptionStatus;
+  subscriptionValidUntilMs: number;
+  subscriptionPlanLabel: string;
+  updatedAt?: Timestamp | null;
+}
+
+export interface CounterPairing {
+  id: string;
+  code: string;
+  merchantId: string;
+  upiId: string;
+  shopName: string;
+  expiresAtMs: number;
+  used: boolean;
+  usedByUid: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface CounterDevice {
+  id: string;
+  merchantId: string;
+  counterUid: string;
+  deviceLabel: string;
+  counterEmail: string;
+  pairingCodeId: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface CounterLink {
+  counterUid: string;
+  merchantId: string;
+  shopName: string;
+  upiId: string;
+  deviceLabel: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -147,12 +227,30 @@ export const VALIDATION = {
   NOTE_MAX: 140,
   BILLING_NOTE_MAX: 200,
   PLAN_LABEL_MAX: 60,
+  DEVICE_LABEL_MAX: 60,
+  PAIRING_CODE_REGEX: /^[0-9]{6}$/,
   AMOUNT_MAX: 10000000,
   PLAN_PRICE_MAX: 100000,
   MIN_ALERT_MAX: 1000000,
   VOICE_RATE_MIN: 0.6,
   VOICE_RATE_MAX: 1.5,
+  VERSION_CODE_MIN: 1,
+  VERSION_CODE_MAX: 999999,
+  VERSION_NAME_MAX: 32,
+  VERSION_NAME_REGEX: /^[0-9A-Za-z._\-+]+$/,
+  UPDATE_URL_MAX: 300,
+  UPDATE_URL_REGEX: /^(https:\/\/.*)?$/,
+  UPDATE_MESSAGE_MAX: 240,
 } as const;
+
+export function normalizeUpiId(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+/** Deterministic Firestore document ID matching firestore.rules upiKeyOf(upiId). */
+export function toUpiRegistryKey(upiId: string): string {
+  return normalizeUpiId(upiId).replace(/@/g, '__at__').replace(/\./g, '__dot__');
+}
 
 export const CURRENCY_META: Record<
   CurrencyCode,
@@ -181,6 +279,21 @@ export const CARD_PROVIDERS = ['Visa Contactless', 'Mastercard Tap', 'RuPay Card
 
 export function isOwnerEmail(email?: string | null): boolean {
   return Boolean(email && email.trim().toLowerCase() === OWNER_ADMIN_EMAIL.toLowerCase());
+}
+
+/** True when owner has enabled minimum version enforcement and installed build is older than required. */
+export function isAppVersionBlocked(
+  installedVersionCode: number,
+  versionConfig: AppVersionConfig | null | undefined
+): boolean {
+  if (!versionConfig || !versionConfig.enforceMinVersion) return false;
+  const current = Number.isFinite(installedVersionCode) && installedVersionCode > 0
+    ? Math.floor(installedVersionCode)
+    : APP_VERSION_CODE;
+  const required = Number.isFinite(versionConfig.minVersionCode) && versionConfig.minVersionCode >= 1
+    ? Math.floor(versionConfig.minVersionCode)
+    : 1;
+  return current < required;
 }
 
 export function hasActiveValidity(

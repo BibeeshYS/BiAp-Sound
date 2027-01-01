@@ -25,10 +25,24 @@ import {
   refundPayment,
   subscribeToMerchantProfile,
   subscribeToPayments,
+  syncLegacyUpiAndCounterState,
   updateMerchantProfile,
   updatePaymentNote,
   type MerchantProfileUpdate,
 } from './lib/merchantService';
+import {
+  cancelCounterPairingCode,
+  clearStaleCounterLink,
+  counterStateToProfileView,
+  generateCounterPairingCode,
+  getMyCounterLink,
+  redeemCounterPairingCode,
+  revokeCounterDevice,
+  subscribeToCounterDeviceMembership,
+  subscribeToCounterState,
+  subscribeToLinkedCounterDevices,
+  unlinkSelfAsCounterDevice,
+} from './lib/counterService';
 import {
   voiceEngine,
   type ActiveVoiceState,
@@ -42,8 +56,10 @@ import {
   drainPendingNativePayments,
   getNativeAlertStatus,
   isNativeAndroidApp,
+  openNativeAppInfoSettings,
   openNativeGoogleAuth,
   openNotificationAccessSettings,
+  requestNativeNotificationPermission,
   requestNativeSmsPermission,
   showAppValidityNotification,
   syncNativeAlertConfig,
@@ -54,11 +70,18 @@ import {
   type NativeVoiceTestResult,
 } from './lib/nativePaymentAlert';
 import {
+  approveRechargeRequest,
   submitRechargeRequest,
+  subscribeToAllRechargeRequests,
+  subscribeToAppVersionConfig,
   subscribeToMyRechargeRequests,
   subscribeToSubscriptionConfig,
 } from './lib/subscriptionService';
+import { findAutoApprovableRechargeMatches } from './lib/utrAutoMatcher';
 import {
+  APP_VERSION_CODE,
+  APP_VERSION_NAME,
+  DEFAULT_APP_VERSION_CONFIG,
   DEFAULT_SUBSCRIPTION_CONFIG,
   VALIDATION,
   canSellerRecharge,
@@ -66,9 +89,13 @@ import {
   formatValidityDate,
   getRemainingValidityDays,
   hasActiveValidity,
+  isAppVersionBlocked,
   isFreeTrialPlan,
   isInExpiryReminderWindow,
   isOwnerEmail,
+  type AppVersionConfig,
+  type CounterDevice,
+  type CounterLink,
   type CreatePaymentInput,
   type MerchantProfile,
   type NavSection,
@@ -87,11 +114,17 @@ import { SettingsView } from './components/SettingsView';
 import { PrepaidRechargeView } from './components/PrepaidRechargeView';
 import { OwnerAdminView } from './components/OwnerAdminView';
 import { ValidityExpiryModal } from './components/ValidityExpiryModal';
+import { AndroidPermissionSetupModal } from './components/AndroidPermissionSetupModal';
+import { ForceUpdateView } from './components/ForceUpdateView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { NativeAuthBridgeView } from './components/NativeAuthBridgeView';
 
 const NATIVE_AUTH_HOST = 'https://biapautoalert.ai.studio';
 const NATIVE_AUTH_STATE_KEY = 'biapsound_native_auth_state';
+const ANDROID_PERM_SETUP_KEY = 'biapsound_android_perm_setup_v1';
+const SPEAKER_ENABLED_KEY = 'biapsound_speaker_enabled';
+const KEEP_AWAKE_KEY = 'biapsound_keep_awake';
+const COUNTER_LANG_KEY = 'biapsound_counter_lang';
 
 function readNativeAuthBridgeParams(): { active: boolean; state: string } {
   try {
@@ -151,8 +184,13 @@ function ConsoleApp() {
   const [subscriptionConfig, setSubscriptionConfig] = useState<SubscriptionConfig>(
     DEFAULT_SUBSCRIPTION_CONFIG
   );
+  const [appVersionConfig, setAppVersionConfig] = useState<AppVersionConfig>(
+    DEFAULT_APP_VERSION_CONFIG
+  );
   const [configLoaded, setConfigLoaded] = useState(false);
   const [myRechargeRequests, setMyRechargeRequests] = useState<RechargeRequest[]>([]);
+  const [ownerRechargeRequests, setOwnerRechargeRequests] = useState<RechargeRequest[]>([]);
+  const [autoApprovedNotice, setAutoApprovedNotice] = useState<string | null>(null);
   const [showRenewScreen, setShowRenewScreen] = useState(false);
   const [showExpiryPopup, setShowExpiryPopup] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -163,7 +201,39 @@ function ConsoleApp() {
     readIncomingSharedSmsFromUrl()
   );
 
-  const [speakerEnabled, setSpeakerEnabled] = useState<boolean>(true);
+  const [counterLink, setCounterLink] = useState<CounterLink | null>(null);
+  const [counterLinkResolved, setCounterLinkResolved] = useState<boolean>(false);
+  const [revokedNotice, setRevokedNotice] = useState<string | null>(null);
+  const [linkedCounterDevices, setLinkedCounterDevices] = useState<CounterDevice[]>([]);
+  const [counterLocalLanguage, setCounterLocalLanguage] = useState<VoiceLanguageCode | null>(() => {
+    try {
+      const saved = window.localStorage.getItem(COUNTER_LANG_KEY);
+      return saved ? (saved as VoiceLanguageCode) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const [speakerEnabled, setSpeakerEnabled] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(SPEAKER_ENABLED_KEY);
+      return saved === null ? true : saved !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [keepAwake, setKeepAwake] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(KEEP_AWAKE_KEY);
+      return saved === '1';
+    } catch {
+      return false;
+    }
+  });
+  const wakeLockSupported =
+    typeof navigator !== 'undefined' &&
+    'wakeLock' in navigator &&
+    typeof (navigator as Navigator & { wakeLock?: { request?: unknown } }).wakeLock?.request === 'function';
   const [preferredVoiceURI, setPreferredVoiceURI] = useState<string>(() => {
     try {
       return (
@@ -180,46 +250,82 @@ function ConsoleApp() {
   const [nativeStatus, setNativeStatus] = useState<NativeAlertStatus>(() => ({
     isNativeAndroid: isNativeAndroidApp(),
     hasPermission: false,
+    hasSmsPermission: false,
+    hasNotificationPermission: false,
     enabled: true,
     allowUpiApps: true,
     allowBankSms: true,
     pendingCount: 0,
   }));
+  const [nativeStatusReady, setNativeStatusReady] = useState<boolean>(() => !isNativeAndroidApp());
+  const [androidPermSetupDone, setAndroidPermSetupDone] = useState<boolean>(() => {
+    if (!isNativeAndroidApp()) return true;
+    try {
+      return window.localStorage.getItem(ANDROID_PERM_SETUP_KEY) === 'done';
+    } catch {
+      return false;
+    }
+  });
 
-  const isOwner = isOwnerEmail(user?.email);
-  const isValidityActive = hasActiveValidity(profile, nowMs);
+  const isCounterDevice = Boolean(counterLink);
+  const effectiveProfile: MerchantProfile | null =
+    profile && isCounterDevice && counterLocalLanguage
+      ? { ...profile, language: counterLocalLanguage }
+      : profile;
+
+  const isOwner = !isCounterDevice && isOwnerEmail(user?.email);
+  const installedVersionCode =
+    nativeStatus.isNativeAndroid &&
+    typeof nativeStatus.appVersionCode === 'number' &&
+    nativeStatus.appVersionCode >= 1
+      ? Math.floor(nativeStatus.appVersionCode)
+      : APP_VERSION_CODE;
+  const installedVersionName =
+    nativeStatus.isNativeAndroid && nativeStatus.appVersionName?.trim()
+      ? nativeStatus.appVersionName.trim()
+      : APP_VERSION_NAME;
+  const isVersionBlocked = Boolean(
+    !isOwner && isAppVersionBlocked(installedVersionCode, appVersionConfig)
+  );
+  const isValidityActive = hasActiveValidity(effectiveProfile, nowMs);
   const remainingValidityDays = getRemainingValidityDays(
-    profile?.subscriptionValidUntilMs ?? 0,
+    effectiveProfile?.subscriptionValidUntilMs ?? 0,
     nowMs
   );
   const isPrepaidLocked = Boolean(
-    profile?.registrationComplete &&
+    effectiveProfile?.registrationComplete &&
       !isOwner &&
       subscriptionConfig.prepaidEnabled &&
       !isValidityActive
   );
   const isInReminderWindow = Boolean(
-    profile?.registrationComplete &&
+    !isCounterDevice &&
+      effectiveProfile?.registrationComplete &&
       !isOwner &&
       subscriptionConfig.prepaidEnabled &&
-      isInExpiryReminderWindow(profile, nowMs)
+      isInExpiryReminderWindow(effectiveProfile, nowMs)
   );
   const canRechargeNow = Boolean(
-    profile?.registrationComplete &&
+    !isCounterDevice &&
+      effectiveProfile?.registrationComplete &&
       !isOwner &&
       subscriptionConfig.prepaidEnabled &&
-      canSellerRecharge(profile, nowMs)
+      canSellerRecharge(effectiveProfile, nowMs)
   );
-  const onFreeTrial = isFreeTrialPlan(profile);
+  const onFreeTrial = isFreeTrialPlan(effectiveProfile);
 
   const announcedIdsRef = useRef<Set<string>>(new Set());
+  const recentSpokenAmountsRef = useRef<Map<number, number>>(new Map());
   const suppressWebVoiceRefsRef = useRef<Set<string>>(new Set());
   const paymentsRef = useRef<PaymentRecord[]>(payments);
   const speakerEnabledRef = useRef<boolean>(speakerEnabled);
-  const profileRef = useRef<MerchantProfile | null>(profile);
+  const profileRef = useRef<MerchantProfile | null>(effectiveProfile);
   const voiceUriRef = useRef<string>(preferredVoiceURI);
-  const isPrepaidLockedRef = useRef<boolean>(isPrepaidLocked);
+  const isPrepaidLockedRef = useRef<boolean>(isPrepaidLocked || isVersionBlocked);
   const expiryPopupShownForUidRef = useRef<string | null>(null);
+  const processedAutoApproveIdsRef = useRef<Set<string>>(new Set());
+  const legacySyncedUidRef = useRef<string | null>(null);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   useEffect(() => {
     paymentsRef.current = payments;
@@ -230,19 +336,97 @@ function ConsoleApp() {
   }, [speakerEnabled]);
 
   useEffect(() => {
-    profileRef.current = profile;
-  }, [profile]);
+    profileRef.current = effectiveProfile;
+  }, [effectiveProfile]);
 
   useEffect(() => {
     voiceUriRef.current = preferredVoiceURI;
   }, [preferredVoiceURI]);
 
   useEffect(() => {
-    isPrepaidLockedRef.current = isPrepaidLocked;
-    if (isPrepaidLocked) {
+    const blocked = isPrepaidLocked || isVersionBlocked;
+    isPrepaidLockedRef.current = blocked;
+    if (blocked) {
       voiceEngine.stop();
     }
-  }, [isPrepaidLocked]);
+  }, [isPrepaidLocked, isVersionBlocked]);
+
+  // Default Keep Screen Awake to ON for newly linked Counter Phones unless user already chose
+  useEffect(() => {
+    if (!isCounterDevice) return;
+    try {
+      if (window.localStorage.getItem(KEEP_AWAKE_KEY) === null) {
+        setKeepAwake(true);
+      }
+    } catch {
+      // Ignore storage error
+    }
+  }, [isCounterDevice]);
+
+  // Manage Screen Wake Lock so counter phones stay awake to announce live payments
+  useEffect(() => {
+    if (!wakeLockSupported) return;
+    const shouldHold = Boolean(
+      keepAwake && user && effectiveProfile?.registrationComplete && !isPrepaidLocked && !isVersionBlocked
+    );
+
+    const releaseLock = async () => {
+      if (wakeLockRef.current) {
+        try {
+          await wakeLockRef.current.release();
+        } catch {
+          // Ignore release failure
+        }
+        wakeLockRef.current = null;
+      }
+    };
+
+    const requestLock = async () => {
+      if (!shouldHold || document.visibilityState !== 'visible') return;
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+        };
+        if (nav.wakeLock) {
+          const sentinel = await nav.wakeLock.request('screen');
+          wakeLockRef.current = sentinel;
+        }
+      } catch {
+        // Ignore wake lock rejection (e.g. low battery mode)
+      }
+    };
+
+    if (shouldHold) {
+      void requestLock();
+    } else {
+      void releaseLock();
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && shouldHold) {
+        void requestLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      void releaseLock();
+    };
+  }, [wakeLockSupported, keepAwake, user, effectiveProfile?.registrationComplete, isPrepaidLocked, isVersionBlocked]);
+
+  // Listen to owner-controlled minimum required app version even before login
+  useEffect(() => {
+    const unsub = subscribeToAppVersionConfig(
+      (nextVersionConfig) => {
+        setAppVersionConfig(nextVersionConfig);
+      },
+      () => {
+        // Keep default non-blocking policy if offline or unreachable
+      }
+    );
+    return unsub;
+  }, []);
 
   useEffect(() => {
     const tick = () => setNowMs(Date.now());
@@ -268,16 +452,25 @@ function ConsoleApp() {
       setUser(nextUser);
       setAuthReady(true);
       if (!nextUser) {
+        setCounterLink(null);
+        setCounterLinkResolved(false);
+        setRevokedNotice(null);
+        setLinkedCounterDevices([]);
         setProfile(null);
         setPayments([]);
         setLoadingPayments(true);
         setConfigLoaded(false);
         setMyRechargeRequests([]);
+        setOwnerRechargeRequests([]);
+        setAutoApprovedNotice(null);
         setShowRenewScreen(false);
         setShowExpiryPopup(false);
         setActiveNav('counter');
         expiryPopupShownForUidRef.current = null;
+        legacySyncedUidRef.current = null;
+        processedAutoApproveIdsRef.current.clear();
         announcedIdsRef.current.clear();
+        recentSpokenAmountsRef.current.clear();
         voiceEngine.stop();
       }
     });
@@ -300,21 +493,108 @@ function ConsoleApp() {
   const displayName = user?.displayName ?? null;
   const userEmail = user?.email ?? null;
 
+  // Step 1 on sign-in: check if this account is linked as a shop Counter Phone
   useEffect(() => {
     if (!authReady || !uid) return;
+    let cancelled = false;
+    setCounterLinkResolved(false);
+
+    void getMyCounterLink(uid)
+      .then((link) => {
+        if (cancelled) return;
+        setCounterLink(link);
+        setCounterLinkResolved(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setCounterLink(null);
+        setCounterLinkResolved(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, uid]);
+
+  // Step 2: subscribe either as a linked Counter Phone OR as a Shop Owner Phone
+  useEffect(() => {
+    if (!authReady || !uid || !counterLinkResolved) return;
 
     let unsubProfile: (() => void) | undefined;
+    let unsubMembership: (() => void) | undefined;
     let unsubPayments: (() => void) | undefined;
     let unsubConfig: (() => void) | undefined;
     let unsubMyRequests: (() => void) | undefined;
+    let unsubLinkedDevices: (() => void) | undefined;
     let cancelled = false;
+
+    announcedIdsRef.current.clear();
+
+    const handleIncomingPayments = (
+      nextPayments: PaymentRecord[],
+      addedIds: string[],
+      isInitial: boolean
+    ) => {
+      setPayments(nextPayments);
+      setLoadingPayments(false);
+
+      if (isInitial) {
+        nextPayments.forEach((item) => announcedIdsRef.current.add(item.id));
+        return;
+      }
+
+      const currentProfile = profileRef.current;
+      if (!currentProfile || addedIds.length === 0 || isPrepaidLockedRef.current) return;
+
+      addedIds.forEach((addedId) => {
+        if (announcedIdsRef.current.has(addedId)) return;
+        announcedIdsRef.current.add(addedId);
+
+        const payment = nextPayments.find((p) => p.id === addedId);
+        if (!payment || payment.status !== 'received') return;
+        if (payment.amount < currentProfile.minAlertAmount) return;
+
+        // Skip speaking if already marked announced (e.g. AUTO_ doc upgraded to official Bank UTR)
+        if (payment.announced) return;
+
+        // Skip duplicate browser speech when Android background TTS already spoke it
+        if (
+          payment.referenceId &&
+          suppressWebVoiceRefsRef.current.has(payment.referenceId)
+        ) {
+          suppressWebVoiceRefsRef.current.delete(payment.referenceId);
+          return;
+        }
+
+        // Prevent rapid double-speaking if an AUTO_ notification and Bank SMS UTR arrive seconds apart
+        const now = Date.now();
+        const lastSpokenAt = recentSpokenAmountsRef.current.get(payment.amount) || 0;
+        if (now - lastSpokenAt < 20_000) {
+          return;
+        }
+
+        if (speakerEnabledRef.current) {
+          recentSpokenAmountsRef.current.set(payment.amount, now);
+          voiceEngine.enqueue(
+            {
+              id: payment.id,
+              amount: payment.amount,
+              currency: payment.currency,
+              method: payment.method,
+              provider: payment.provider,
+              payerName: payment.payerName,
+              cardLast4: payment.cardLast4,
+            },
+            buildVoicePrefs(currentProfile)
+          );
+        } else {
+          setMutedArrivalBanner(payment);
+        }
+      });
+    };
 
     const boot = async () => {
       try {
-        const ensured = await ensureMerchantProfile(uid, displayName, userEmail);
-        if (cancelled) return;
-        setProfile(ensured);
-
         unsubConfig = subscribeToSubscriptionConfig(
           (nextCfg) => {
             setSubscriptionConfig(nextCfg);
@@ -324,6 +604,75 @@ function ConsoleApp() {
             setConfigLoaded(true);
           }
         );
+
+        if (counterLink) {
+          // Counter Phone Mode: read non-PII counterState + read-only payments; monitor revocation live
+          const merchantId = counterLink.merchantId;
+          setLoadingPayments(true);
+
+          unsubMembership = subscribeToCounterDeviceMembership(
+            merchantId,
+            uid,
+            (device) => {
+              if (cancelled) return;
+              if (!device) {
+                void clearStaleCounterLink(uid);
+                voiceEngine.stop();
+                setCounterLink(null);
+                setProfile(null);
+                setPayments([]);
+                setActiveNav('counter');
+                setRevokedNotice(
+                  'This counter phone was unlinked by the shop owner. Enter a new 6-digit pairing code to reconnect.'
+                );
+              }
+            },
+            () => {
+              // Permission error occurs immediately after owner revokes counterDevices/{uid}
+              if (cancelled) return;
+              void clearStaleCounterLink(uid);
+              voiceEngine.stop();
+              setCounterLink(null);
+              setProfile(null);
+              setPayments([]);
+              setActiveNav('counter');
+              setRevokedNotice(
+                'This counter phone was unlinked by the shop owner. Enter a new 6-digit pairing code to reconnect.'
+              );
+            }
+          );
+
+          unsubProfile = subscribeToCounterState(
+            merchantId,
+            (state) => {
+              if (cancelled) return;
+              if (state) {
+                setProfile(counterStateToProfileView(state));
+              }
+            },
+            () => {
+              // Handled by membership revocation listener if access was revoked
+            }
+          );
+
+          unsubPayments = subscribeToPayments(
+            merchantId,
+            handleIncomingPayments,
+            () => {
+              // Handled by membership revocation listener if access was revoked
+            }
+          );
+          return;
+        }
+
+        // Owner Phone Mode
+        const ensured = await ensureMerchantProfile(uid, displayName, userEmail);
+        if (cancelled) return;
+        setProfile(ensured);
+        if (ensured.registrationComplete && legacySyncedUidRef.current !== uid) {
+          legacySyncedUidRef.current = uid;
+          void syncLegacyUpiAndCounterState(uid, ensured).catch(() => {});
+        }
 
         unsubMyRequests = subscribeToMyRechargeRequests(
           uid,
@@ -335,63 +684,32 @@ function ConsoleApp() {
           }
         );
 
+        unsubLinkedDevices = subscribeToLinkedCounterDevices(
+          uid,
+          (devices) => {
+            setLinkedCounterDevices(devices);
+          },
+          () => {
+            // Keep existing device list on transient error
+          }
+        );
+
         unsubProfile = subscribeToMerchantProfile(
           uid,
           (nextProfile) => {
-            if (nextProfile) setProfile(nextProfile);
+            if (!nextProfile) return;
+            setProfile(nextProfile);
+            if (nextProfile.registrationComplete && legacySyncedUidRef.current !== uid) {
+              legacySyncedUidRef.current = uid;
+              void syncLegacyUpiAndCounterState(uid, nextProfile).catch(() => {});
+            }
           },
           (err) => setRuntimeError(err)
         );
 
         unsubPayments = subscribeToPayments(
           uid,
-          (nextPayments, addedIds, isInitial) => {
-            setPayments(nextPayments);
-            setLoadingPayments(false);
-
-            if (isInitial) {
-              nextPayments.forEach((item) => announcedIdsRef.current.add(item.id));
-              return;
-            }
-
-            const currentProfile = profileRef.current;
-            if (!currentProfile || addedIds.length === 0 || isPrepaidLockedRef.current) return;
-
-            addedIds.forEach((addedId) => {
-              if (announcedIdsRef.current.has(addedId)) return;
-              announcedIdsRef.current.add(addedId);
-
-              const payment = nextPayments.find((p) => p.id === addedId);
-              if (!payment || payment.status !== 'received') return;
-              if (payment.amount < currentProfile.minAlertAmount) return;
-
-              // Skip duplicate browser speech when Android background TTS already spoke it
-              if (
-                payment.referenceId &&
-                suppressWebVoiceRefsRef.current.has(payment.referenceId)
-              ) {
-                suppressWebVoiceRefsRef.current.delete(payment.referenceId);
-                return;
-              }
-
-              if (speakerEnabledRef.current) {
-                voiceEngine.enqueue(
-                  {
-                    id: payment.id,
-                    amount: payment.amount,
-                    currency: payment.currency,
-                    method: payment.method,
-                    provider: payment.provider,
-                    payerName: payment.payerName,
-                    cardLast4: payment.cardLast4,
-                  },
-                  buildVoicePrefs(currentProfile)
-                );
-              } else {
-                setMutedArrivalBanner(payment);
-              }
-            });
-          },
+          handleIncomingPayments,
           (err) => setRuntimeError(err)
         );
       } catch (err) {
@@ -406,16 +724,90 @@ function ConsoleApp() {
     return () => {
       cancelled = true;
       unsubProfile?.();
+      unsubMembership?.();
       unsubPayments?.();
       unsubConfig?.();
       unsubMyRequests?.();
+      unsubLinkedDevices?.();
     };
-  }, [authReady, uid, displayName, userEmail, buildVoicePrefs]);
+  }, [authReady, uid, displayName, userEmail, counterLinkResolved, counterLink, buildVoicePrefs]);
+
+  // Owner-only live subscription to all seller recharge requests so auto-UTR verification works on every tab
+  useEffect(() => {
+    if (!authReady || !uid || !isOwner) {
+      setOwnerRechargeRequests([]);
+      return;
+    }
+    const unsub = subscribeToAllRechargeRequests(
+      (reqs) => setOwnerRechargeRequests(reqs),
+      () => {
+        // Keep existing state on transient read error
+      }
+    );
+    return unsub;
+  }, [authReady, uid, isOwner]);
+
+  // Bidirectional Auto-Approve Matching UTR (works whether Bank SMS arrives first OR Seller submits UTR first)
+  useEffect(() => {
+    if (!isOwner || !userEmail || !subscriptionConfig.autoApproveUtrEnabled) return;
+    if (ownerRechargeRequests.length === 0 || payments.length === 0) return;
+
+    const matches = findAutoApprovableRechargeMatches(
+      ownerRechargeRequests,
+      payments,
+      Date.now(),
+      processedAutoApproveIdsRef.current
+    );
+    if (matches.length === 0) return;
+
+    let cancelled = false;
+    matches.forEach(({ request, matchedPayment, normalizedUtr }) => {
+      if (processedAutoApproveIdsRef.current.has(request.id)) return;
+      // Lock immediately so overlapping snapshot updates can never double-approve
+      processedAutoApproveIdsRef.current.add(request.id);
+
+      const note = `Auto-approved · Matched UTR ${normalizedUtr} (₹${matchedPayment.amount})`;
+      void approveRechargeRequest(request, userEmail, note)
+        .then(() => {
+          if (cancelled) return;
+          setAutoApprovedNotice(
+            `Auto-approved ₹${request.amount} (+${request.planDays}d) for ${request.shopName} · UTR ${normalizedUtr}`
+          );
+          window.setTimeout(() => {
+            setAutoApprovedNotice((prev) =>
+              prev && prev.includes(normalizedUtr) ? null : prev
+            );
+          }, 7000);
+        })
+        .catch(() => {
+          // Release lock on transient write error so next snapshot can retry safely
+          processedAutoApproveIdsRef.current.delete(request.id);
+        });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOwner, userEmail, subscriptionConfig.autoApproveUtrEnabled, ownerRechargeRequests, payments]);
 
   // Refresh Android NotificationListenerService status on load and when returning from Android Settings
   const refreshNativeStatus = useCallback(async () => {
     const next = await getNativeAlertStatus();
     setNativeStatus(next);
+    setNativeStatusReady(true);
+    if (
+      next.isNativeAndroid &&
+      next.hasPermission &&
+      next.hasSmsPermission &&
+      next.hasNotificationPermission
+    ) {
+      try {
+        window.localStorage.setItem(ANDROID_PERM_SETUP_KEY, 'done');
+      } catch {
+        // Ignore storage error
+      }
+      setAndroidPermSetupDone(true);
+    }
   }, []);
 
   useEffect(() => {
@@ -434,21 +826,27 @@ function ConsoleApp() {
   }, [refreshNativeStatus]);
 
   // Mirror seller voice settings & prepaid expiry into Android SharedPreferences for background TTS
-  // Automatically pauses native background alerts when seller prepaid validity is expired
+  // Automatically pauses native background alerts on linked Counter Phones, expired plans, or blocked versions
   useEffect(() => {
-    if (!profile) return;
+    if (isVersionBlocked || isCounterDevice) {
+      void syncNativeAlertConfig({ enabled: false });
+      return;
+    }
+    if (!effectiveProfile) return;
     void syncNativeAlertConfig({
       enabled: speakerEnabled && !isPrepaidLocked,
-      language: profile.language,
-      voiceRate: profile.voiceRate,
-      voiceVolume: profile.voiceVolume,
-      minAlertAmount: profile.minAlertAmount,
-      announcePayer: profile.announcePayer,
-      announceMethod: profile.announceMethod,
-      prepaidEnforced: Boolean(!isOwner && subscriptionConfig.prepaidEnabled && profile.registrationComplete),
-      validUntilMs: profile.subscriptionValidUntilMs,
+      language: effectiveProfile.language,
+      voiceRate: effectiveProfile.voiceRate,
+      voiceVolume: effectiveProfile.voiceVolume,
+      minAlertAmount: effectiveProfile.minAlertAmount,
+      announcePayer: effectiveProfile.announcePayer,
+      announceMethod: effectiveProfile.announceMethod,
+      prepaidEnforced: Boolean(
+        !isOwner && subscriptionConfig.prepaidEnabled && effectiveProfile.registrationComplete
+      ),
+      validUntilMs: effectiveProfile.subscriptionValidUntilMs,
     });
-  }, [profile, speakerEnabled, isPrepaidLocked, isOwner, subscriptionConfig.prepaidEnabled]);
+  }, [effectiveProfile, speakerEnabled, isPrepaidLocked, isVersionBlocked, isCounterDevice, isOwner, subscriptionConfig.prepaidEnabled]);
 
   // Show expiry popup ONCE per login session and send daily app notification during the 3-day pre-expiry window
   useEffect(() => {
@@ -540,7 +938,7 @@ function ConsoleApp() {
   );
 
   useEffect(() => {
-    if (!uid || !profile?.registrationComplete || isPrepaidLocked) return;
+    if (!uid || isCounterDevice || !effectiveProfile?.registrationComplete || isPrepaidLocked) return;
 
     const drain = async () => {
       if (isPrepaidLockedRef.current) return;
@@ -583,7 +981,7 @@ function ConsoleApp() {
       removeFallbackListener();
       document.removeEventListener('visibilitychange', onResume);
     };
-  }, [uid, profile?.registrationComplete, isPrepaidLocked, ingestNativePayment, buildVoicePrefs]);
+  }, [uid, isCounterDevice, effectiveProfile?.registrationComplete, isPrepaidLocked, ingestNativePayment, buildVoicePrefs]);
 
   // Handle Google Sign-In callback returning from Chrome Custom Tab into the Android APK
   const completeNativeAuthCallback = useCallback(
@@ -716,16 +1114,73 @@ function ConsoleApp() {
       upiId: data.upiId,
       language: data.language,
     });
+    legacySyncedUidRef.current = uid;
+  };
+
+  const handleLinkCounterPhone = async (code: string, deviceLabel: string) => {
+    if (!uid) return;
+    voiceEngine.unlockAudio();
+    const link = await redeemCounterPairingCode(code, uid, user?.email || '', deviceLabel);
+    setRevokedNotice(null);
+    setProfile(null);
+    setPayments([]);
+    setLoadingPayments(true);
+    setActiveNav('counter');
+    setCounterLink(link);
+  };
+
+  const handleUnlinkCounterDevice = async () => {
+    if (!uid || !counterLink) return;
+    voiceEngine.stop();
+    await unlinkSelfAsCounterDevice(counterLink.merchantId, uid);
+    setCounterLink(null);
+    setProfile(null);
+    setPayments([]);
+    setActiveNav('counter');
+    setRevokedNotice(null);
+  };
+
+  const handleGeneratePairingCode = async () => {
+    if (!uid || !effectiveProfile) {
+      throw new Error('Shop profile is not ready yet.');
+    }
+    return generateCounterPairingCode(uid, effectiveProfile);
+  };
+
+  const handleCancelPairingCode = async (codeId: string) => {
+    await cancelCounterPairingCode(codeId);
+  };
+
+  const handleRevokeCounterDevice = async (counterUid: string) => {
+    if (!uid) return;
+    await revokeCounterDevice(uid, counterUid);
   };
 
   const handleToggleSpeaker = () => {
     voiceEngine.unlockAudio();
     setSpeakerEnabled((prev) => {
       const next = !prev;
+      try {
+        window.localStorage.setItem(SPEAKER_ENABLED_KEY, next ? '1' : '0');
+      } catch {
+        // Ignore storage error
+      }
       if (!next) {
         voiceEngine.stop();
       } else {
         setMutedArrivalBanner(null);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleKeepAwake = () => {
+    setKeepAwake((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(KEEP_AWAKE_KEY, next ? '1' : '0');
+      } catch {
+        // Ignore storage error
       }
       return next;
     });
@@ -742,15 +1197,15 @@ function ConsoleApp() {
 
   const handleRecordPayment = useCallback(
     async (input: CreatePaymentInput) => {
-      if (!uid) return;
+      if (!uid || isCounterDevice) return;
       voiceEngine.unlockAudio();
       await recordPayment(uid, input);
     },
-    [uid]
+    [uid, isCounterDevice]
   );
 
   const handleReplayPayment = (payment: PaymentRecord) => {
-    if (!profile) return;
+    if (!effectiveProfile) return;
     voiceEngine.unlockAudio();
     voiceEngine.speakImmediate(
       {
@@ -762,12 +1217,12 @@ function ConsoleApp() {
         payerName: payment.payerName,
         cardLast4: payment.cardLast4,
       },
-      buildVoicePrefs(profile)
+      buildVoicePrefs(effectiveProfile)
     );
   };
 
   const handleTestAlert = () => {
-    if (!profile) return;
+    if (!effectiveProfile) return;
     voiceEngine.unlockAudio();
     voiceEngine.speakImmediate(
       {
@@ -778,32 +1233,41 @@ function ConsoleApp() {
         provider: 'Google Pay',
         payerName: 'Ananya',
       },
-      buildVoicePrefs(profile)
+      buildVoicePrefs(effectiveProfile)
     );
   };
 
   const handleQuickLanguageChange = async (lang: VoiceLanguageCode) => {
+    if (isCounterDevice) {
+      setCounterLocalLanguage(lang);
+      try {
+        window.localStorage.setItem(COUNTER_LANG_KEY, lang);
+      } catch {
+        // Ignore storage error
+      }
+      return;
+    }
     if (!uid) return;
     await updateMerchantProfile(uid, { language: lang });
   };
 
   const handleSaveProfile = async (updates: MerchantProfileUpdate) => {
-    if (!uid) return;
+    if (!uid || isCounterDevice) return;
     await updateMerchantProfile(uid, updates);
   };
 
   const handleUpdateNote = async (paymentId: string, note: string) => {
-    if (!uid) return;
+    if (!uid || isCounterDevice) return;
     await updatePaymentNote(uid, paymentId, note);
   };
 
   const handleRefundPayment = async (paymentId: string) => {
-    if (!uid) return;
+    if (!uid || isCounterDevice) return;
     await refundPayment(uid, paymentId);
   };
 
   const handleDeletePayment = async (paymentId: string) => {
-    if (!uid) return;
+    if (!uid || isCounterDevice) return;
     await deletePayment(uid, paymentId);
   };
 
@@ -815,10 +1279,28 @@ function ConsoleApp() {
     await openNotificationAccessSettings();
   }, []);
 
-  const handleRequestSmsPermission = useCallback(async () => {
+  const handleOpenAppInfoSettings = useCallback(async () => {
+    await openNativeAppInfoSettings();
+  }, []);
+
+  const handleRequestNotificationPermission = useCallback(async (): Promise<void> => {
+    await requestNativeNotificationPermission();
+    await refreshNativeStatus();
+  }, [refreshNativeStatus]);
+
+  const handleRequestSmsPermission = useCallback(async (): Promise<void> => {
     await requestNativeSmsPermission();
     await refreshNativeStatus();
   }, [refreshNativeStatus]);
+
+  const handleCompleteAndroidPermSetup = useCallback(() => {
+    try {
+      window.localStorage.setItem(ANDROID_PERM_SETUP_KEY, 'done');
+    } catch {
+      // Ignore storage error
+    }
+    setAndroidPermSetupDone(true);
+  }, []);
 
   const handleToggleNativeSource = useCallback(
     async (key: 'allowUpiApps' | 'allowBankSms', value: boolean) => {
@@ -854,11 +1336,55 @@ function ConsoleApp() {
     });
   };
 
-  if (!authReady) {
+  if (!authReady || !nativeStatusReady) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <p className="text-sm font-medium text-slate-500">Loading BiAp Sound...</p>
       </div>
+    );
+  }
+
+  if (isVersionBlocked) {
+    return (
+      <>
+        <ForceUpdateView
+          installedVersionCode={installedVersionCode}
+          installedVersionName={installedVersionName}
+          versionConfig={appVersionConfig}
+          userEmail={user?.email}
+          onRecheck={async () => {
+            if (nativeStatus.isNativeAndroid) {
+              await refreshNativeStatus();
+            } else {
+              window.location.reload();
+            }
+          }}
+          onSignOut={user ? handleSignOut : undefined}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  if (
+    nativeStatus.isNativeAndroid &&
+    !androidPermSetupDone &&
+    (!nativeStatus.hasNotificationPermission ||
+      !nativeStatus.hasSmsPermission ||
+      !nativeStatus.hasPermission)
+  ) {
+    return (
+      <>
+        <AndroidPermissionSetupModal
+          nativeStatus={nativeStatus}
+          onRequestNotificationPermission={handleRequestNotificationPermission}
+          onRequestSmsPermission={handleRequestSmsPermission}
+          onOpenAppInfoSettings={handleOpenAppInfoSettings}
+          onOpenNotificationAccess={handleOpenNotificationAccess}
+          onComplete={handleCompleteAndroidPermSetup}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -875,24 +1401,28 @@ function ConsoleApp() {
     );
   }
 
-  if (!profile || !configLoaded) {
+  if (!counterLinkResolved || !effectiveProfile || !configLoaded) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-        <p className="text-sm font-medium text-slate-500">Loading your UPI account...</p>
+        <p className="text-sm font-medium text-slate-500">
+          {isCounterDevice ? 'Connecting to shop soundbox...' : 'Loading your UPI account...'}
+        </p>
       </div>
     );
   }
 
-  if (!profile.registrationComplete) {
+  if (!effectiveProfile.registrationComplete) {
     return (
       <>
         <SellerRegistrationView
-          profile={profile}
+          profile={effectiveProfile}
           userEmail={user.email}
           nativeStatus={nativeStatus}
+          revokedNotice={revokedNotice}
           onOpenNotificationAccess={handleOpenNotificationAccess}
           onRequestSmsPermission={handleRequestSmsPermission}
           onCompleteRegistration={handleCompleteRegistration}
+          onLinkCounterPhone={handleLinkCounterPhone}
           onSignOut={handleSignOut}
         />
         <OfflineIndicator />
@@ -901,11 +1431,63 @@ function ConsoleApp() {
   }
 
   if (isPrepaidLocked) {
+    if (isCounterDevice) {
+      return (
+        <>
+          <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+            <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+              <div className="flex items-center gap-3">
+                <img
+                  src="/biap-logo.png"
+                  alt="BiAp Sound logo"
+                  referrerPolicy="no-referrer"
+                  className="w-10 h-10 rounded-xl object-cover shrink-0"
+                />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-amber-700">Shop Plan Expired</p>
+                  <h1 className="text-lg font-bold text-slate-900 truncate">
+                    {effectiveProfile.shopName}
+                  </h1>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1.5 leading-relaxed">
+                <p className="font-semibold">
+                  Counter voice alerts are paused for <span className="font-mono">{effectiveProfile.upiId}</span>.
+                </p>
+                <p>
+                  Ask the shop owner to renew BiAp Sound on the owner&apos;s phone. Alerts on this counter phone will resume automatically as soon as the plan is renewed.
+                </p>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleUnlinkCounterDevice()}
+                  className="w-full sm:flex-1 px-4 py-2.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer min-h-[44px]"
+                >
+                  Unlink Counter Phone
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="w-full sm:flex-1 px-4 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors cursor-pointer min-h-[44px]"
+                >
+                  Sign out
+                </button>
+              </div>
+            </div>
+          </div>
+          <OfflineIndicator />
+        </>
+      );
+    }
+
     return (
       <>
         <PrepaidRechargeView
           mode="locked"
-          profile={profile}
+          profile={effectiveProfile}
           userEmail={user.email}
           config={subscriptionConfig}
           myRequests={myRechargeRequests}
@@ -922,7 +1504,7 @@ function ConsoleApp() {
       <>
         <PrepaidRechargeView
           mode="renew"
-          profile={profile}
+          profile={effectiveProfile}
           userEmail={user.email}
           config={subscriptionConfig}
           myRequests={myRechargeRequests}
@@ -935,14 +1517,19 @@ function ConsoleApp() {
     );
   }
 
-  const navItems = isOwner
-    ? [
-        ...BASE_NAV_ITEMS,
-        { id: 'owner' as NavSection, label: 'Owner Panel', mobileLabel: 'Owner', icon: ShieldCheck },
-      ]
-    : BASE_NAV_ITEMS;
+  const navItems = isCounterDevice
+    ? BASE_NAV_ITEMS.filter((item) => item.id !== 'settings')
+    : isOwner
+      ? [
+          ...BASE_NAV_ITEMS,
+          { id: 'owner' as NavSection, label: 'Owner Panel', mobileLabel: 'Owner', icon: ShieldCheck },
+        ]
+      : BASE_NAV_ITEMS;
 
-  const resolvedNav: NavSection = activeNav === 'owner' && !isOwner ? 'counter' : activeNav;
+  const resolvedNav: NavSection =
+    (activeNav === 'owner' && !isOwner) || (activeNav === 'settings' && isCounterDevice)
+      ? 'counter'
+      : activeNav;
   const currentNavMeta = navItems.find((item) => item.id === resolvedNav) || navItems[0];
 
   return (
@@ -986,11 +1573,16 @@ function ConsoleApp() {
         <div className="p-4 border-t border-slate-200 space-y-3">
           <div className="px-2">
             <p className="text-xs font-semibold text-slate-900 truncate">
-              {profile.shopName}
+              {effectiveProfile.shopName}
             </p>
             <p className="font-mono text-xs text-slate-500 truncate mt-0.5">
-              {profile.upiId}
+              {effectiveProfile.upiId}
             </p>
+            {isCounterDevice && counterLink && (
+              <p className="mt-1 text-[11px] font-medium text-emerald-700 truncate">
+                Counter Speaker · {counterLink.deviceLabel}
+              </p>
+            )}
             {!isOwner && subscriptionConfig.prepaidEnabled && isValidityActive && (
               canRechargeNow ? (
                 <button
@@ -1007,8 +1599,8 @@ function ConsoleApp() {
                 <p className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
                   <CalendarClock className="w-3.5 h-3.5 shrink-0" />
                   <span>
-                    {onFreeTrial ? 'Trial · ' : ''}
-                    {remainingValidityDays}d left (till {formatValidityDate(profile.subscriptionValidUntilMs)})
+                    {isCounterDevice ? 'Shared · ' : onFreeTrial ? 'Trial · ' : ''}
+                    {remainingValidityDays}d left (till {formatValidityDate(effectiveProfile.subscriptionValidUntilMs)})
                   </span>
                 </p>
               )
@@ -1041,29 +1633,64 @@ function ConsoleApp() {
             </span>
             <span className="text-slate-300 lg:hidden" aria-hidden="true">/</span>
             <span className="text-slate-500 hidden lg:inline truncate">
-              {profile.shopName}
+              {effectiveProfile.shopName}
             </span>
             <span className="text-slate-300 hidden lg:inline" aria-hidden="true">/</span>
             <h1 className="font-semibold text-slate-900 truncate text-sm lg:text-base">
               {currentNavMeta.label}
             </h1>
           </div>
-          {!isOwner && subscriptionConfig.prepaidEnabled && isValidityActive && (
-            canRechargeNow ? (
-              <button
-                type="button"
-                onClick={() => setShowRenewScreen(true)}
-                className="text-xs font-semibold text-amber-700 hover:text-amber-800 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {remainingValidityDays}d left · Recharge
-              </button>
-            ) : (
-              <span className="text-xs font-medium text-emerald-700 whitespace-nowrap shrink-0">
-                {onFreeTrial ? `Trial · ${remainingValidityDays}d left` : `${remainingValidityDays}d left`}
-              </span>
-            )
-          )}
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            {!isOwner && subscriptionConfig.prepaidEnabled && isValidityActive && (
+              canRechargeNow ? (
+                <button
+                  type="button"
+                  onClick={() => setShowRenewScreen(true)}
+                  className="text-xs font-semibold text-amber-700 hover:text-amber-800 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {remainingValidityDays}d left · Recharge
+                </button>
+              ) : (
+                <span className="text-xs font-medium text-emerald-700 whitespace-nowrap shrink-0">
+                  {isCounterDevice
+                    ? `Counter · ${remainingValidityDays}d left`
+                    : onFreeTrial
+                      ? `Trial · ${remainingValidityDays}d left`
+                      : `${remainingValidityDays}d left`}
+                </span>
+              )
+            )}
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              aria-label="Sign out"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[34px]"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span>Sign out</span>
+            </button>
+          </div>
         </header>
+
+        {autoApprovedNotice && isOwner && (
+          <div
+            role="status"
+            className="bg-emerald-50 border-b border-emerald-200 px-4 sm:px-6 lg:px-8 py-2.5 flex items-center justify-between gap-3 text-xs text-emerald-950"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+              <span className="font-medium truncate">{autoApprovedNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAutoApprovedNotice(null)}
+              aria-label="Dismiss auto-approval notice"
+              className="p-1 text-emerald-800 hover:text-emerald-950 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {isInReminderWindow && (
           <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 lg:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
@@ -1078,7 +1705,7 @@ function ConsoleApp() {
                     expires in <strong>{remainingValidityDays} days</strong>
                   </>
                 )}{' '}
-                ({formatValidityDate(profile.subscriptionValidUntilMs)}).
+                ({formatValidityDate(effectiveProfile.subscriptionValidUntilMs)}).
               </span>
             </div>
             <button
@@ -1108,8 +1735,18 @@ function ConsoleApp() {
                 type="button"
                 onClick={() => {
                   setSpeakerEnabled(true);
+                  try {
+                    window.localStorage.setItem(SPEAKER_ENABLED_KEY, '1');
+                  } catch {
+                    // Ignore storage error
+                  }
                   handleReplayPayment(mutedArrivalBanner);
-                  if (uid && !mutedArrivalBanner.announced && mutedArrivalBanner.status === 'received') {
+                  if (
+                    uid &&
+                    !isCounterDevice &&
+                    !mutedArrivalBanner.announced &&
+                    mutedArrivalBanner.status === 'received'
+                  ) {
                     void markPaymentAnnounced(uid, mutedArrivalBanner.id).catch(() => {});
                   }
                   setMutedArrivalBanner(null);
@@ -1133,7 +1770,7 @@ function ConsoleApp() {
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 lg:py-8">
           {resolvedNav === 'counter' ? (
             <SoundboxView
-              profile={profile}
+              profile={effectiveProfile}
               payments={payments}
               loadingPayments={loadingPayments}
               speakerEnabled={speakerEnabled}
@@ -1152,12 +1789,22 @@ function ConsoleApp() {
               onTestAlert={handleTestAlert}
               onStopAudio={() => voiceEngine.stop()}
               onOpenTransactions={() => setActiveNav('transactions')}
+              isOwner={isOwner}
+              subscriptionConfig={subscriptionConfig}
+              onOpenRecharge={!isCounterDevice ? () => setShowRenewScreen(true) : undefined}
+              isCounterDevice={isCounterDevice}
+              counterDeviceLabel={counterLink?.deviceLabel}
+              onUnlinkCounterDevice={isCounterDevice ? handleUnlinkCounterDevice : undefined}
+              keepAwake={keepAwake}
+              onToggleKeepAwake={handleToggleKeepAwake}
+              wakeLockSupported={wakeLockSupported}
             />
           ) : resolvedNav === 'transactions' ? (
             <TransactionsView
-              profile={profile}
+              profile={effectiveProfile}
               payments={payments}
               loadingPayments={loadingPayments}
+              readOnly={isCounterDevice}
               onReplayPayment={handleReplayPayment}
               onUpdateNote={handleUpdateNote}
               onRefundPayment={handleRefundPayment}
@@ -1168,17 +1815,27 @@ function ConsoleApp() {
             <OwnerAdminView
               ownerEmail={user.email || ''}
               config={subscriptionConfig}
+              versionConfig={appVersionConfig}
+              installedVersionCode={installedVersionCode}
+              installedVersionName={installedVersionName}
             />
           ) : (
             <div className="space-y-6">
               <SettingsView
-                profile={profile}
+                profile={effectiveProfile}
                 preferredVoiceURI={preferredVoiceURI}
                 onChangePreferredVoiceURI={handleChangeVoiceURI}
                 onSaveProfile={handleSaveProfile}
                 isOwner={isOwner}
                 subscriptionConfig={subscriptionConfig}
                 onOpenRecharge={() => setShowRenewScreen(true)}
+                installedVersionCode={installedVersionCode}
+                installedVersionName={installedVersionName}
+                linkedCounterDevices={linkedCounterDevices}
+                onGeneratePairingCode={handleGeneratePairingCode}
+                onCancelPairingCode={handleCancelPairingCode}
+                onRevokeCounterDevice={handleRevokeCounterDevice}
+                onLinkCounterPhone={handleLinkCounterPhone}
               />
               <div className="max-w-4xl lg:hidden pt-2">
                 <button
@@ -1201,7 +1858,9 @@ function ConsoleApp() {
         className="fixed bottom-0 left-0 right-0 z-30 lg:hidden bg-white/95 backdrop-blur-md border-t border-slate-200 pb-[env(safe-area-inset-bottom)]"
       >
         <div
-          className={`grid ${isOwner ? 'grid-cols-4' : 'grid-cols-3'} h-14 max-w-lg mx-auto`}
+          className={`grid ${
+            navItems.length === 4 ? 'grid-cols-4' : navItems.length === 2 ? 'grid-cols-2' : 'grid-cols-3'
+          } h-14 max-w-lg mx-auto`}
         >
           {navItems.map((item) => {
             const Icon = item.icon;
@@ -1225,7 +1884,7 @@ function ConsoleApp() {
 
       {showExpiryPopup && isInReminderWindow && (
         <ValidityExpiryModal
-          profile={profile}
+          profile={effectiveProfile}
           config={subscriptionConfig}
           onRechargeNow={() => {
             setShowExpiryPopup(false);

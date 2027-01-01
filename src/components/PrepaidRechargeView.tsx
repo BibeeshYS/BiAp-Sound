@@ -27,6 +27,7 @@ import {
   type RechargeRequest,
   type SubscriptionConfig,
 } from '../types';
+import { isNativeAndroidApp, openNativeExternalUrl } from '../lib/nativePaymentAlert';
 
 interface PrepaidRechargeViewProps {
   mode: 'locked' | 'renew';
@@ -58,6 +59,7 @@ export function PrepaidRechargeView({
   const [utrReference, setUtrReference] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [copiedUpi, setCopiedUpi] = useState(false);
+  const [launchingUpi, setLaunchingUpi] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submittedSuccess, setSubmittedSuccess] = useState(false);
@@ -141,6 +143,22 @@ export function PrepaidRechargeView({
       window.setTimeout(() => setCopiedUpi(false), 2000);
     } catch {
       // Clipboard fallback ignored
+    }
+  };
+
+  const handleOpenNativeUpiApp = async () => {
+    if (!upiPayUri) return;
+    setLaunchingUpi(true);
+    setError(null);
+    try {
+      const opened = await openNativeExternalUrl(upiPayUri);
+      if (!opened) {
+        setError('No UPI app could be opened automatically. Please scan the QR code or copy the UPI ID to pay.');
+      }
+    } catch {
+      setError('No UPI app could be opened automatically. Please scan the QR code or copy the UPI ID to pay.');
+    } finally {
+      setLaunchingUpi(false);
     }
   };
 
@@ -399,13 +417,27 @@ export function PrepaidRechargeView({
                   </button>
                 </div>
 
-                <a
-                  href={upiPayUri}
-                  className="mt-3 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-slate-950 bg-emerald-400 rounded-xl hover:bg-emerald-300 transition-colors min-h-[44px]"
-                >
-                  <ExternalLink className="w-4 h-4 shrink-0" />
-                  <span>Pay ₹{activePlan.price} in UPI App</span>
-                </a>
+                {isNativeAndroidApp() ? (
+                  <button
+                    type="button"
+                    disabled={launchingUpi}
+                    onClick={() => void handleOpenNativeUpiApp()}
+                    className="mt-3 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-slate-950 bg-emerald-400 rounded-xl hover:bg-emerald-300 disabled:opacity-60 transition-colors cursor-pointer min-h-[44px]"
+                  >
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                    <span>
+                      {launchingUpi ? 'Opening UPI App...' : `Pay ₹${activePlan.price} in UPI App`}
+                    </span>
+                  </button>
+                ) : (
+                  <a
+                    href={upiPayUri}
+                    className="mt-3 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-slate-950 bg-emerald-400 rounded-xl hover:bg-emerald-300 transition-colors min-h-[44px]"
+                  >
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                    <span>Pay ₹{activePlan.price} in UPI App</span>
+                  </a>
+                )}
               </div>
 
               <form onSubmit={handleSubmit} className="md:col-span-7 space-y-4">
@@ -436,7 +468,9 @@ export function PrepaidRechargeView({
                     className="w-full px-3.5 py-3 font-mono text-base text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-emerald-600"
                   />
                   <p className="text-xs text-slate-500 mt-1.5">
-                    Copy the 12-digit UPI Ref / UTR from GPay, PhonePe, Paytm, or your bank SMS after paying.
+                    {config.autoApproveUtrEnabled
+                      ? 'Enter the exact 12-digit UPI Ref / UTR from GPay, PhonePe, Paytm, or your bank SMS — validity unlocks automatically once matched.'
+                      : 'Copy the 12-digit UPI Ref / UTR from GPay, PhonePe, Paytm, or your bank SMS after paying.'}
                   </p>
                 </div>
 

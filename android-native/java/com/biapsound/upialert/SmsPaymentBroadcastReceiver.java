@@ -94,8 +94,14 @@ public class SmsPaymentBroadcastReceiver extends BroadcastReceiver {
             return;
         }
 
-        if (PaymentVoiceAnnouncer.isDuplicate(parsed)) {
+        PaymentVoiceAnnouncer.DedupAction dedupAction = PaymentVoiceAnnouncer.evaluateDuplicate(parsed);
+        if (dedupAction == PaymentVoiceAnnouncer.DedupAction.DROP_DUPLICATE) {
             lastSmsEvent = "duplicate";
+            return;
+        }
+        if (dedupAction == PaymentVoiceAnnouncer.DedupAction.SILENT_UTR_ONLY) {
+            lastSmsEvent = "utr_captured_" + parsed.amount;
+            PaymentVoiceAnnouncer.deliverSilently(context, parsed, timestamp);
             return;
         }
 

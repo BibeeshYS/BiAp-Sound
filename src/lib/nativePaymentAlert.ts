@@ -4,6 +4,10 @@ export interface NativeAlertStatus {
   isNativeAndroid: boolean;
   hasPermission: boolean;
   hasSmsPermission?: boolean;
+  hasNotificationPermission?: boolean;
+  androidSdkInt?: number;
+  appVersionCode?: number;
+  appVersionName?: string;
   serviceConnected?: boolean;
   lastReaderEvent?: string;
   lastSmsEvent?: string;
@@ -74,6 +78,9 @@ interface CapacitorPluginHandle {
 interface PaymentAlertCapacitorPlugin {
   getStatus: () => Promise<NativeAlertStatus>;
   requestSmsPermission?: () => Promise<{ granted: boolean }>;
+  requestNotificationPermission?: () => Promise<{ granted: boolean }>;
+  openAppInfoSettings?: () => Promise<void>;
+  openExternalUrl?: (options: { url: string }) => Promise<void>;
   openNotificationAccessSettings: () => Promise<void>;
   openExternalAuth: (options: { url: string }) => Promise<void>;
   consumePendingAuth: () => Promise<NativeAuthCallbackPayload>;
@@ -85,6 +92,7 @@ interface PaymentAlertCapacitorPlugin {
     ok: boolean;
     phrase?: string;
     resolvedLanguage?: string;
+    usedFallbackEnglish?: boolean;
     status?: string;
   }>;
   stopSpeaking?: () => Promise<void>;
@@ -159,6 +167,47 @@ export async function requestNativeSmsPermission(): Promise<boolean> {
   }
 }
 
+export async function requestNativeNotificationPermission(): Promise<boolean> {
+  const plugin = getPlugin();
+  if (!plugin?.requestNotificationPermission) return false;
+  try {
+    const res = await plugin.requestNotificationPermission();
+    return Boolean(res?.granted);
+  } catch {
+    return false;
+  }
+}
+
+export async function openNativeAppInfoSettings(): Promise<boolean> {
+  const plugin = getPlugin();
+  if (!plugin?.openAppInfoSettings) return false;
+  try {
+    await plugin.openAppInfoSettings();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function openNativeExternalUrl(url: string): Promise<boolean> {
+  const cleanUrl = url.trim();
+  if (
+    !cleanUrl.startsWith('https://') &&
+    !cleanUrl.startsWith('market://') &&
+    !cleanUrl.startsWith('upi://')
+  ) {
+    return false;
+  }
+  const plugin = getPlugin();
+  if (!plugin?.openExternalUrl) return false;
+  try {
+    await plugin.openExternalUrl({ url: cleanUrl });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function openNotificationAccessSettings(): Promise<boolean> {
   const plugin = getPlugin();
   if (!plugin) return false;
@@ -219,14 +268,26 @@ export async function testNativeBackgroundVoice(): Promise<NativeVoiceTestResult
   }
 }
 
-export async function speakNativePayment(options: NativeSpeakOptions): Promise<boolean> {
+export interface NativeSpeakResult {
+  ok: boolean;
+  phrase?: string;
+  resolvedLanguage?: string;
+  usedFallbackEnglish?: boolean;
+}
+
+export async function speakNativePayment(options: NativeSpeakOptions): Promise<NativeSpeakResult> {
   const plugin = getPlugin();
-  if (!plugin?.speakPayment) return false;
+  if (!plugin?.speakPayment) return { ok: false };
   try {
     const res = await plugin.speakPayment(options);
-    return Boolean(res?.ok);
+    return {
+      ok: Boolean(res?.ok),
+      phrase: res?.phrase,
+      resolvedLanguage: res?.resolvedLanguage,
+      usedFallbackEnglish: Boolean(res?.usedFallbackEnglish),
+    };
   } catch {
-    return false;
+    return { ok: false };
   }
 }
 

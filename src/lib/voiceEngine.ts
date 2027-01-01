@@ -1,5 +1,6 @@
 import {
   CURRENCY_META,
+  VOICE_LANGUAGES,
   type ChimeStyle,
   type CurrencyCode,
   type PaymentMethod,
@@ -36,22 +37,148 @@ export interface ActiveVoiceState {
   currentAlert: VoiceAlertPayload | null;
   currentPhrase: string;
   queueLength: number;
+  fallbackNotice: string | null;
 }
 
 type StateListener = (state: ActiveVoiceState) => void;
 
+const ONES_WORDS = [
+  'zero',
+  'one',
+  'two',
+  'three',
+  'four',
+  'five',
+  'six',
+  'seven',
+  'eight',
+  'nine',
+  'ten',
+  'eleven',
+  'twelve',
+  'thirteen',
+  'fourteen',
+  'fifteen',
+  'sixteen',
+  'seventeen',
+  'eighteen',
+  'nineteen',
+];
+
+const TENS_WORDS = [
+  '',
+  '',
+  'twenty',
+  'thirty',
+  'forty',
+  'fifty',
+  'sixty',
+  'seventy',
+  'eighty',
+  'ninety',
+];
+
+function twoDigitWords(n: number): string {
+  if (n < 20) return ONES_WORDS[n] || '';
+  const tens = Math.floor(n / 10);
+  const ones = n % 10;
+  return ones > 0 ? `${TENS_WORDS[tens]} ${ONES_WORDS[ones]}` : TENS_WORDS[tens];
+}
+
+function threeDigitWords(n: number): string {
+  const hundreds = Math.floor(n / 100);
+  const rest = n % 100;
+  if (hundreds > 0 && rest > 0) {
+    return `${ONES_WORDS[hundreds]} hundred and ${twoDigitWords(rest)}`;
+  }
+  if (hundreds > 0) {
+    return `${ONES_WORDS[hundreds]} hundred`;
+  }
+  return twoDigitWords(rest);
+}
+
+/**
+ * Converts a non-negative integer into natural Indian English words
+ * (e.g., 340 -> "three hundred and forty", 125000 -> "one lakh twenty five thousand").
+ */
+export function numberToIndianEnglishWords(value: number): string {
+  const n = Math.floor(Math.abs(value));
+  if (!Number.isFinite(n)) return 'zero';
+  if (n === 0) return 'zero';
+  if (n >= 1_000_000_000_000) return String(n);
+
+  const parts: string[] = [];
+  let rem = n;
+
+  const crore = Math.floor(rem / 10_000_000);
+  if (crore > 0) {
+    parts.push(`${numberToIndianEnglishWords(crore)} crore`);
+    rem %= 10_000_000;
+  }
+
+  const lakh = Math.floor(rem / 100_000);
+  if (lakh > 0) {
+    parts.push(`${twoDigitWords(lakh)} lakh`);
+    rem %= 100_000;
+  }
+
+  const thousand = Math.floor(rem / 1_000);
+  if (thousand > 0) {
+    parts.push(`${twoDigitWords(thousand)} thousand`);
+    rem %= 1_000;
+  }
+
+  if (rem > 0) {
+    if (parts.length > 0 && rem < 100) {
+      parts.push(`and ${twoDigitWords(rem)}`);
+    } else {
+      parts.push(threeDigitWords(rem));
+    }
+  }
+
+  return parts.join(' ');
+}
+
+function capitalizeFirst(text: string): string {
+  if (!text) return '';
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 function formatSpokenAmount(amount: number, currency: CurrencyCode, lang: VoiceLanguageCode): string {
-  const rounded = Math.round(amount * 100) / 100;
+  const rounded = Math.round(Math.max(0, amount) * 100) / 100;
   const whole = Math.floor(rounded);
   const frac = Math.round((rounded - whole) * 100);
   const meta = CURRENCY_META[currency] || CURRENCY_META.INR;
 
   if (lang === 'en-IN') {
-    const unit = whole === 1 ? meta.majorSingular : meta.majorPlural;
-    if (frac > 0) {
-      return `${whole} ${unit} and ${frac} ${meta.minorPlural}`;
+    const wholeWords = numberToIndianEnglishWords(whole);
+    const fracWords = frac > 0 ? numberToIndianEnglishWords(frac) : '';
+    const minorUnit = frac === 1 && currency === 'INR' ? 'paisa' : meta.minorPlural;
+
+    if (currency === 'INR') {
+      if (whole === 0 && frac > 0) {
+        return `${capitalizeFirst(fracWords)} ${minorUnit}`;
+      }
+      if (whole === 1 && frac === 0) {
+        return 'One rupee';
+      }
+      if (whole === 1 && frac > 0) {
+        return `Rupee one and ${fracWords} ${minorUnit}`;
+      }
+      if (frac > 0) {
+        return `Rupees ${wholeWords} and ${fracWords} ${minorUnit}`;
+      }
+      return `Rupees ${wholeWords}`;
     }
-    return `${whole} ${unit}`;
+
+    const majorUnit = whole === 1 ? meta.majorSingular : meta.majorPlural;
+    if (whole === 0 && frac > 0) {
+      return `${capitalizeFirst(fracWords)} ${minorUnit}`;
+    }
+    if (frac > 0) {
+      return `${capitalizeFirst(wholeWords)} ${majorUnit} and ${fracWords} ${minorUnit}`;
+    }
+    return `${capitalizeFirst(wholeWords)} ${majorUnit}`;
   }
 
   const regionalUnit: Record<VoiceLanguageCode, Record<CurrencyCode, string>> = {
@@ -73,61 +200,164 @@ function formatSpokenAmount(amount: number, currency: CurrencyCode, lang: VoiceL
   return `${whole} ${unit}`;
 }
 
+function normalizeWordCasing(word: string): string {
+  const letters = word.match(/\p{L}/gu);
+  if (!letters || letters.length === 0) return word;
+
+  const hasUpper = letters.some((ch) => ch !== ch.toLowerCase() && ch === ch.toUpperCase());
+  const hasLower = letters.some((ch) => ch !== ch.toUpperCase() && ch === ch.toLowerCase());
+
+  // Preserve single-letter initials (e.g. "K") and non-cased scripts (Hindi/Tamil/etc.)
+  if (letters.length === 1 && hasUpper) {
+    return word;
+  }
+
+  // Convert ALL-CAPS ("ANANYA") or all-lowercase ("ananya") to Title Case ("Ananya").
+  // Preserve intentional mixed case ("Ananya", "DeSouza", "McDonald").
+  if ((hasUpper && !hasLower) || (!hasUpper && hasLower)) {
+    const lower = word.toLowerCase();
+    return lower.replace(/\p{L}/u, (ch) => ch.toUpperCase());
+  }
+
+  return word;
+}
+
+/**
+ * Normalizes payer names from bank SMS / UPI notifications (often sent in ALL CAPS
+ * like "ANANYA" or as VPA handles like "ananya.nair99@okaxis") into natural Title Case
+ * so TTS engines pronounce them as words instead of spelling each letter individually.
+ */
+export function formatPayerNameForSpeech(raw?: string): string {
+  if (!raw) return '';
+  let value = raw.trim();
+  if (!value) return '';
+
+  const isVpa = value.includes('@');
+  if (isVpa) {
+    const atIdx = value.indexOf('@');
+    const handle = atIdx > 0 ? value.slice(0, atIdx) : '';
+    const lettersOnly = handle.replace(/[^\p{L}]/gu, '');
+    if (lettersOnly.length < 2) {
+      return '';
+    }
+    value = handle;
+  }
+
+  value = value.replace(/[_\-./]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!value) return '';
+
+  const tokens = value.split(' ');
+  const normalized: string[] = [];
+
+  for (const rawToken of tokens) {
+    if (!rawToken) continue;
+    let token = rawToken.replace(/^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, '');
+    if (!token) continue;
+
+    if (isVpa) {
+      const stripped = token.replace(/\d+/g, '');
+      if (stripped) {
+        token = stripped;
+      } else {
+        continue;
+      }
+    } else if (/^\p{L}{3,}\d{2,}$/u.test(token)) {
+      token = token.replace(/\d+$/, '');
+    }
+
+    const formatted = normalizeWordCasing(token);
+    if (formatted) {
+      normalized.push(formatted);
+    }
+  }
+
+  return normalized.join(' ').trim();
+}
+
 export function buildAnnouncementPhrase(
   payload: VoiceAlertPayload,
   prefs: VoicePreferences
 ): string {
   const spokenAmount = formatSpokenAmount(payload.amount, payload.currency, prefs.language);
-  const payer = prefs.announcePayer && payload.payerName?.trim() ? payload.payerName.trim() : '';
+  const payer = prefs.announcePayer ? formatPayerNameForSpeech(payload.payerName) : '';
   const isUpi = payload.method === 'upi';
 
   switch (prefs.language) {
     case 'hi-IN': {
+      const payerPart = payer ? `, ${payer} से` : '';
       const methodPart = prefs.announceMethod
         ? isUpi
-          ? 'UPI द्वारा'
-          : 'कार्ड द्वारा'
+          ? ', UPI द्वारा'
+          : ', कार्ड द्वारा'
         : '';
-      const payerPart = payer ? `${payer} से ` : '';
-      return `${payerPart}${methodPart ? `${methodPart} ` : ''}${spokenAmount} प्राप्त हुए।`.trim();
+      return `${spokenAmount} प्राप्त हुए${payerPart}${methodPart}।`;
     }
     case 'ta-IN': {
-      const methodPart = prefs.announceMethod ? (isUpi ? 'UPI மூலம் ' : 'கார்டு மூலம் ') : '';
-      const payerPart = payer ? `${payer} இடமிருந்து ` : '';
-      return `${payerPart}${methodPart}${spokenAmount} பெறப்பட்டது.`;
+      const payerPart = payer ? `, ${payer} இடமிருந்து` : '';
+      const methodPart = prefs.announceMethod
+        ? isUpi
+          ? ', UPI மூலம்'
+          : ', கார்டு மூலம்'
+        : '';
+      return `${spokenAmount} பெறப்பட்டது${payerPart}${methodPart}.`;
     }
     case 'te-IN': {
-      const methodPart = prefs.announceMethod ? (isUpi ? 'UPI ద్వారా ' : 'కార్డ్ ద్వారా ') : '';
-      const payerPart = payer ? `${payer} నుండి ` : '';
-      return `${payerPart}${methodPart}${spokenAmount} అందాయి.`;
+      const payerPart = payer ? `, ${payer} నుండి` : '';
+      const methodPart = prefs.announceMethod
+        ? isUpi
+          ? ', UPI ద్వారా'
+          : ', కార్డ్ ద్వారా'
+        : '';
+      return `${spokenAmount} అందాయి${payerPart}${methodPart}.`;
     }
     case 'kn-IN': {
-      const methodPart = prefs.announceMethod ? (isUpi ? 'UPI ಮೂಲಕ ' : 'ಕಾರ್ಡ್ ಮೂಲಕ ') : '';
-      const payerPart = payer ? `${payer} ಅವರಿಂದ ` : '';
-      return `${payerPart}${methodPart}${spokenAmount} ಸ್ವೀಕರಿಸಲಾಗಿದೆ.`;
+      const payerPart = payer ? `, ${payer} ಅವರಿಂದ` : '';
+      const methodPart = prefs.announceMethod
+        ? isUpi
+          ? ', UPI ಮೂಲಕ'
+          : ', ಕಾರ್ಡ್ ಮೂಲಕ'
+        : '';
+      return `${spokenAmount} ಸ್ವೀಕರಿಸಲಾಗಿದೆ${payerPart}${methodPart}.`;
     }
     case 'ml-IN': {
-      const methodPart = prefs.announceMethod ? (isUpi ? 'UPI വഴി ' : 'കാർഡ് വഴി ') : '';
-      const payerPart = payer ? `${payer} ൽ നിന്ന് ` : '';
-      return `${payerPart}${methodPart}${spokenAmount} ലഭിച്ചു.`;
+      const payerPart = payer ? `, ${payer} ൽ നിന്ന്` : '';
+      const methodPart = prefs.announceMethod
+        ? isUpi
+          ? ', UPI വഴി'
+          : ', കാർഡ് വഴി'
+        : '';
+      return `${spokenAmount} ലഭിച്ചു${payerPart}${methodPart}.`;
     }
     case 'mr-IN': {
-      const methodPart = prefs.announceMethod ? (isUpi ? 'UPI द्वारे ' : 'कार्डद्वारे ') : '';
-      const payerPart = payer ? `${payer} कडून ` : '';
-      return `${payerPart}${methodPart}${spokenAmount} प्राप्त झाले.`;
+      const payerPart = payer ? `, ${payer} कडून` : '';
+      const methodPart = prefs.announceMethod
+        ? isUpi
+          ? ', UPI द्वारे'
+          : ', कार्डद्वारे'
+        : '';
+      return `${spokenAmount} प्राप्त झाले${payerPart}${methodPart}.`;
     }
     case 'bn-IN': {
-      const methodPart = prefs.announceMethod ? (isUpi ? 'UPI-এ ' : 'কার্ডের মাধ্যমে ') : '';
-      const payerPart = payer ? `${payer} থেকে ` : '';
-      return `${payerPart}${methodPart}${spokenAmount} প্রাপ্ত হয়েছে।`;
+      const payerPart = payer ? `, ${payer} থেকে` : '';
+      const methodPart = prefs.announceMethod
+        ? isUpi
+          ? ', UPI-এর মাধ্যমে'
+          : ', কার্ডের মাধ্যমে'
+        : '';
+      return `${spokenAmount} পাওয়া গেছে${payerPart}${methodPart}।`;
     }
     case 'gu-IN': {
-      const methodPart = prefs.announceMethod ? (isUpi ? 'UPI દ્વારા ' : 'કાર્ડ દ્વારા ') : '';
-      const payerPart = payer ? `${payer} તરફથી ` : '';
-      return `${payerPart}${methodPart}${spokenAmount} પ્રાપ્ત થયા.`;
+      const payerPart = payer ? `, ${payer} તરફથી` : '';
+      const methodPart = prefs.announceMethod
+        ? isUpi
+          ? ', UPI દ્વારા'
+          : ', કાર્ડ દ્વારા'
+        : '';
+      return `${spokenAmount} પ્રાપ્ત થયા${payerPart}${methodPart}.`;
     }
     case 'en-IN':
     default: {
+      const payerPart = payer ? ` from ${payer}` : '';
       const methodPart = prefs.announceMethod
         ? isUpi
           ? ' on UPI'
@@ -135,10 +365,24 @@ export function buildAnnouncementPhrase(
             ? ` by card ending ${payload.cardLast4.split('').join(' ')}`
             : ' by card'
         : '';
-      const payerPart = payer ? ` from ${payer}` : '';
-      return `Received ${spokenAmount}${methodPart}${payerPart}.`;
+      return `${spokenAmount} received${payerPart}${methodPart}.`;
     }
   }
+}
+
+function getLanguageDisplayName(lang: VoiceLanguageCode): string {
+  return VOICE_LANGUAGES.find((item) => item.code === lang)?.label || lang;
+}
+
+function normalizeLangTag(tag: string): string {
+  return tag.trim().toLowerCase().replace(/_/g, '-');
+}
+
+function matchesLanguagePrefix(voiceLang: string, targetLang: string): boolean {
+  const normVoice = normalizeLangTag(voiceLang);
+  const normTarget = normalizeLangTag(targetLang);
+  const targetPrefix = normTarget.split('-')[0];
+  return normVoice === targetPrefix || normVoice.startsWith(`${targetPrefix}-`);
 }
 
 class SoundboxVoiceEngine {
@@ -147,6 +391,7 @@ class SoundboxVoiceEngine {
   private speaking = false;
   private currentAlert: VoiceAlertPayload | null = null;
   private currentPhrase = '';
+  private fallbackNotice: string | null = null;
   private listeners = new Set<StateListener>();
 
   public subscribe(listener: StateListener): () => void {
@@ -163,6 +408,7 @@ class SoundboxVoiceEngine {
       currentAlert: this.currentAlert,
       currentPhrase: this.currentPhrase,
       queueLength: this.queue.length,
+      fallbackNotice: this.fallbackNotice,
     };
   }
 
@@ -178,6 +424,31 @@ class SoundboxVoiceEngine {
   public getAvailableVoices(): SpeechSynthesisVoice[] {
     if (!this.isSpeechSupported()) return [];
     return window.speechSynthesis.getVoices();
+  }
+
+  public hasVoiceForLanguage(lang: VoiceLanguageCode): boolean {
+    if (isNativeAndroidApp()) return true;
+    const voices = this.getAvailableVoices();
+    if (!voices.length) return lang === 'en-IN';
+    return voices.some((v) => matchesLanguagePrefix(v.lang, lang));
+  }
+
+  private ensureVoicesLoaded(): Promise<SpeechSynthesisVoice[]> {
+    if (!this.isSpeechSupported()) return Promise.resolve([]);
+    const immediate = window.speechSynthesis.getVoices();
+    if (immediate.length > 0) return Promise.resolve(immediate);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.speechSynthesis.removeEventListener?.('voiceschanged', done);
+        resolve(window.speechSynthesis.getVoices());
+      };
+      window.speechSynthesis.addEventListener?.('voiceschanged', done);
+      window.setTimeout(done, 250);
+    });
   }
 
   public unlockAudio(): boolean {
@@ -295,27 +566,99 @@ class SoundboxVoiceEngine {
     this.speaking = false;
     this.currentAlert = null;
     this.currentPhrase = '';
+    this.fallbackNotice = null;
     this.emit();
   }
 
-  private pickVoice(lang: VoiceLanguageCode, preferredURI?: string): SpeechSynthesisVoice | null {
-    const voices = this.getAvailableVoices();
+  private findExactLanguageVoice(
+    voices: SpeechSynthesisVoice[],
+    lang: VoiceLanguageCode,
+    preferredURI?: string
+  ): SpeechSynthesisVoice | null {
     if (!voices.length) return null;
 
     if (preferredURI) {
-      const exact = voices.find((v) => v.voiceURI === preferredURI);
-      if (exact) return exact;
+      const exactPreferred = voices.find(
+        (v) => v.voiceURI === preferredURI && matchesLanguagePrefix(v.lang, lang)
+      );
+      if (exactPreferred) return exactPreferred;
     }
 
-    const langPrefix = lang.split('-')[0].toLowerCase();
+    const normTarget = normalizeLangTag(lang);
     return (
-      voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase()) ||
-      voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix)) ||
-      voices.find((v) => v.lang.toLowerCase() === 'en-in') ||
-      voices.find((v) => v.lang.toLowerCase().startsWith('en')) ||
+      voices.find((v) => normalizeLangTag(v.lang) === normTarget) ||
+      voices.find((v) => matchesLanguagePrefix(v.lang, lang)) ||
+      null
+    );
+  }
+
+  private findEnglishFallbackVoice(
+    voices: SpeechSynthesisVoice[],
+    preferredURI?: string
+  ): SpeechSynthesisVoice | null {
+    if (!voices.length) return null;
+    if (preferredURI) {
+      const preferredEn = voices.find(
+        (v) => v.voiceURI === preferredURI && matchesLanguagePrefix(v.lang, 'en-IN')
+      );
+      if (preferredEn) return preferredEn;
+    }
+    return (
+      voices.find((v) => normalizeLangTag(v.lang) === 'en-in') ||
+      voices.find((v) => normalizeLangTag(v.lang) === 'en-gb') ||
+      voices.find((v) => normalizeLangTag(v.lang) === 'en-us') ||
+      voices.find((v) => matchesLanguagePrefix(v.lang, 'en-IN')) ||
       voices[0] ||
       null
     );
+  }
+
+  private resolveBrowserSpeechPlan(
+    payload: VoiceAlertPayload,
+    prefs: VoicePreferences,
+    voices: SpeechSynthesisVoice[]
+  ): {
+    phrase: string;
+    voice: SpeechSynthesisVoice | null;
+    lang: string;
+    fallbackNotice: string | null;
+  } {
+    const matchedVoice = this.findExactLanguageVoice(voices, prefs.language, prefs.voiceURI);
+
+    if (prefs.language === 'en-IN') {
+      const englishVoice = matchedVoice || this.findEnglishFallbackVoice(voices, prefs.voiceURI);
+      return {
+        phrase: buildAnnouncementPhrase(payload, prefs),
+        voice: englishVoice,
+        lang: englishVoice?.lang || 'en-IN',
+        fallbackNotice: null,
+      };
+    }
+
+    if (matchedVoice) {
+      return {
+        phrase: buildAnnouncementPhrase(payload, prefs),
+        voice: matchedVoice,
+        lang: matchedVoice.lang || prefs.language,
+        fallbackNotice: null,
+      };
+    }
+
+    // Never feed non-Latin script (Hindi/Tamil/Malayalam/etc.) to an English TTS voice,
+    // which silently skips all regional words and only reads Latin tokens like "Ananya UPI 340".
+    const englishVoice = this.findEnglishFallbackVoice(voices, prefs.voiceURI);
+    const englishPhrase = buildAnnouncementPhrase(payload, {
+      ...prefs,
+      language: 'en-IN',
+    });
+    const langLabel = getLanguageDisplayName(prefs.language);
+
+    return {
+      phrase: englishPhrase,
+      voice: englishVoice,
+      lang: englishVoice?.lang || 'en-IN',
+      fallbackNotice: `${langLabel} voice pack is not installed in this browser, so the full English announcement was spoken instead.`,
+    };
   }
 
   private async processNext() {
@@ -329,19 +672,20 @@ class SoundboxVoiceEngine {
     }
 
     const { payload, prefs } = next;
-    const phrase = buildAnnouncementPhrase(payload, prefs);
+    const initialPhrase = buildAnnouncementPhrase(payload, prefs);
 
     this.speaking = true;
     this.currentAlert = payload;
-    this.currentPhrase = phrase;
+    this.currentPhrase = initialPhrase;
+    this.fallbackNotice = null;
     this.emit();
 
     if (isNativeAndroidApp()) {
       if (prefs.voiceVolume > 0) {
-        const spokeNatively = await speakNativePayment({
+        const nativeResult = await speakNativePayment({
           amount: payload.amount,
           provider: payload.provider || 'UPI',
-          payerName: payload.payerName || '',
+          payerName: formatPayerNameForSpeech(payload.payerName),
           language: prefs.language,
           voiceRate: prefs.voiceRate,
           voiceVolume: prefs.voiceVolume,
@@ -349,11 +693,25 @@ class SoundboxVoiceEngine {
           announceMethod: prefs.announceMethod,
           playChime: prefs.chimeStyle !== 'none',
         });
-        if (!spokeNatively) {
+        if (nativeResult.phrase) {
+          this.currentPhrase = nativeResult.phrase;
+        }
+        if (nativeResult.usedFallbackEnglish && prefs.language !== 'en-IN') {
+          const langLabel = getLanguageDisplayName(prefs.language);
+          this.fallbackNotice = `${langLabel} voice pack is not installed on this phone yet (install via Android Settings → Text-to-Speech). Spoke full English announcement instead.`;
+        }
+        this.emit();
+        if (!nativeResult.ok) {
           await this.playChime(prefs.chimeStyle, prefs.voiceVolume, payload.method);
         }
       }
     } else {
+      const voices = await this.ensureVoicesLoaded();
+      const plan = this.resolveBrowserSpeechPlan(payload, prefs, voices);
+      this.currentPhrase = plan.phrase;
+      this.fallbackNotice = plan.fallbackNotice;
+      this.emit();
+
       await this.playChime(prefs.chimeStyle, prefs.voiceVolume, payload.method);
 
       if (!this.speaking) {
@@ -364,15 +722,14 @@ class SoundboxVoiceEngine {
         await new Promise<void>((resolve) => {
           try {
             window.speechSynthesis.cancel();
-            const utterance = new SpeechSynthesisUtterance(phrase);
-            utterance.lang = prefs.language;
+            const utterance = new SpeechSynthesisUtterance(plan.phrase);
+            utterance.lang = plan.lang;
             utterance.rate = Math.max(0.6, Math.min(1.5, prefs.voiceRate));
             utterance.volume = Math.max(0, Math.min(1, prefs.voiceVolume));
             utterance.pitch = 1.02;
 
-            const voice = this.pickVoice(prefs.language, prefs.voiceURI);
-            if (voice) {
-              utterance.voice = voice;
+            if (plan.voice) {
+              utterance.voice = plan.voice;
             }
 
             let settled = false;

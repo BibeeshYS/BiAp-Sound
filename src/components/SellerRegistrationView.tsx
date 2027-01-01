@@ -12,6 +12,7 @@ import {
   Settings,
   ExternalLink,
   Smartphone,
+  Link2,
 } from 'lucide-react';
 import {
   VALIDATION,
@@ -20,6 +21,7 @@ import {
   type VoiceLanguageCode,
 } from '../types';
 import { voiceEngine } from '../lib/voiceEngine';
+import { checkUpiIdAvailability } from '../lib/merchantService';
 import { verifyReceivedSms } from '../lib/upiSmsParser';
 import {
   addNativePaymentListener,
@@ -35,6 +37,7 @@ interface SellerRegistrationViewProps {
   profile: MerchantProfile;
   userEmail?: string | null;
   nativeStatus: NativeAlertStatus;
+  revokedNotice?: string | null;
   onOpenNotificationAccess: () => Promise<void>;
   onRequestSmsPermission: () => Promise<void>;
   onCompleteRegistration: (data: {
@@ -43,6 +46,7 @@ interface SellerRegistrationViewProps {
     upiId: string;
     language: VoiceLanguageCode;
   }) => Promise<void>;
+  onLinkCounterPhone: (code: string, deviceLabel: string) => Promise<void>;
   onSignOut: () => Promise<void>;
 }
 
@@ -56,16 +60,24 @@ export function SellerRegistrationView({
   profile,
   userEmail,
   nativeStatus,
+  revokedNotice,
   onOpenNotificationAccess,
   onRequestSmsPermission,
   onCompleteRegistration,
+  onLinkCounterPhone,
   onSignOut,
 }: SellerRegistrationViewProps) {
+  const [setupMode, setSetupMode] = useState<'owner' | 'counter'>('owner');
   const [step, setStep] = useState<'details' | 'verify'>('details');
   const [mobileNumber, setMobileNumber] = useState(profile.mobileNumber || '');
-  const [upiId, setUpiId] = useState(profile.upiId || '');
+  const [upiId, setUpiId] = useState((profile.upiId || '').toLowerCase());
   const [shopName, setShopName] = useState(profile.shopName || '');
   const [language, setLanguage] = useState<VoiceLanguageCode>(profile.language || 'en-IN');
+
+  const [pairingCode, setPairingCode] = useState('');
+  const [deviceLabel, setDeviceLabel] = useState('Shop Counter Phone');
+  const [checkingUpi, setCheckingUpi] = useState(false);
+  const [linkingCounter, setLinkingCounter] = useState(false);
 
   const [verifyCode] = useState<string>(() => createVerifyCode());
   const [qrPreviewUrl, setQrPreviewUrl] = useState<string>('');
@@ -95,7 +107,7 @@ export function SellerRegistrationView({
   const isMobileValid =
     normalizedMobile.length >= 10 && VALIDATION.MOBILE_REGEX.test(normalizedMobile);
 
-  const trimmedUpi = upiId.trim();
+  const trimmedUpi = upiId.trim().toLowerCase();
   const isUpiValid = trimmedUpi.length > 0 && VALIDATION.UPI_ID_REGEX.test(trimmedUpi);
   const resolvedShopName = shopName.trim() || trimmedUpi.split('@')[0] || 'My Shop';
 
@@ -309,10 +321,10 @@ export function SellerRegistrationView({
   };
 
   const handleApplyHandle = (handle: string) => {
-    const existingBase = upiId.split('@')[0].trim().replace(/[^a-zA-Z0-9._-]/g, '');
+    const existingBase = upiId.split('@')[0].trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
     const mobileDigits = mobileNumber.replace(/\D/g, '').slice(-10);
     const base = existingBase || mobileDigits || 'myshop';
-    setUpiId(`${base}${handle}`);
+    setUpiId(`${base}${handle.toLowerCase()}`);
   };
 
   const handleTestVoice = () => {
@@ -337,7 +349,7 @@ export function SellerRegistrationView({
     );
   };
 
-  const handleProceedToVerify = (e: React.FormEvent) => {
+  const handleProceedToVerify = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
@@ -355,10 +367,47 @@ export function SellerRegistrationView({
       return;
     }
 
+    setCheckingUpi(true);
+    try {
+      const availability = await checkUpiIdAvailability(trimmedUpi, profile.ownerId);
+      if (!availability.available) {
+        setError(
+          'This UPI ID is already registered to another shop account. To use this phone as a shop counter speaker, switch to "Link as Counter Phone" above and enter the 6-digit pairing code from the shop owner.'
+        );
+        return;
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to verify UPI ID availability. Please try again.'
+      );
+      return;
+    } finally {
+      setCheckingUpi(false);
+    }
+
     voiceEngine.unlockAudio();
     setSmsText('');
     setVerifiedInfo(null);
     setStep('verify');
+  };
+
+  const handleSubmitCounterLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const cleanCode = pairingCode.replace(/\D/g, '').slice(0, 6);
+    if (!VALIDATION.PAIRING_CODE_REGEX.test(cleanCode)) {
+      setError('Enter the 6-digit pairing code generated on the shop owner’s phone.');
+      return;
+    }
+    setLinkingCounter(true);
+    try {
+      voiceEngine.unlockAudio();
+      await onLinkCounterPhone(cleanCode, deviceLabel.trim() || 'Shop Counter Phone');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to link counter phone.');
+    } finally {
+      setLinkingCounter(false);
+    }
   };
 
   const verifyManualSms = async (raw: string) => {
@@ -426,6 +475,132 @@ export function SellerRegistrationView({
       </header>
 
       <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 pt-8 pb-[calc(2.5rem+env(safe-area-inset-bottom))] lg:py-12">
+        {revokedNotice && (
+          <div
+            role="status"
+            className="mb-6 flex items-start gap-2.5 px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900"
+          >
+            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <span>{revokedNotice}</span>
+          </div>
+        )}
+
+        {step === 'details' && (
+          <div className="mb-6 flex flex-wrap items-center gap-2 border-b border-slate-200 pb-4">
+            <button
+              type="button"
+              onClick={() => {
+                setSetupMode('owner');
+                setError(null);
+              }}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer min-h-[44px] ${
+                setupMode === 'owner'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <Smartphone className="w-4 h-4 shrink-0" />
+              <span>Register Shop (Owner Phone)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSetupMode('counter');
+                setError(null);
+              }}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer min-h-[44px] ${
+                setupMode === 'counter'
+                  ? 'bg-emerald-600 text-white border-emerald-600'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <Link2 className="w-4 h-4 shrink-0" />
+              <span>Link as Counter Phone</span>
+            </button>
+          </div>
+        )}
+
+        {setupMode === 'counter' && step === 'details' ? (
+          <div className="max-w-xl bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-5">
+            <div>
+              <p className="text-xs font-semibold text-emerald-700 mb-1.5">
+                Counter Speaker Mode · No Bank SIM Needed
+              </p>
+              <h1 className="text-2xl font-bold tracking-tight text-slate-900 mb-2">
+                Link this phone to your shop
+              </h1>
+              <p className="text-sm text-slate-600 leading-relaxed">
+                Ask the shop owner to open <strong>BiAp Sound → Settings → Linked Counter Phones</strong> and tap <strong>Generate 6-Digit Code</strong>. Once linked, this phone shares the shop&apos;s UPI QR, live voice alerts, and subscription validity.
+              </p>
+            </div>
+
+            <form onSubmit={(e) => void handleSubmitCounterLink(e)} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="counter-pairing-code"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  6-Digit Owner Pairing Code
+                </label>
+                <input
+                  id="counter-pairing-code"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  required
+                  maxLength={6}
+                  value={pairingCode}
+                  onChange={(e) => setPairingCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="123456"
+                  className="w-full px-4 py-3 font-mono text-2xl tracking-[0.35em] text-center font-bold text-slate-900 bg-white border border-slate-300 rounded-xl focus:outline-none focus:border-emerald-600 min-h-[54px]"
+                />
+                <p className="text-xs text-slate-500 mt-1.5">
+                  One-time code valid for 5 minutes. The shop owner can unlink this device anytime.
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="counter-device-label"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Counter Device Name
+                </label>
+                <input
+                  id="counter-device-label"
+                  type="text"
+                  required
+                  maxLength={VALIDATION.DEVICE_LABEL_MAX}
+                  value={deviceLabel}
+                  onChange={(e) => setDeviceLabel(e.target.value)}
+                  placeholder="e.g. Main Counter Phone or Billing Desk"
+                  className="w-full px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600 min-h-[44px]"
+                />
+              </div>
+
+              {error && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 leading-relaxed"
+                >
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={linkingCounter || pairingCode.length !== 6}
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 disabled:opacity-60 transition-colors cursor-pointer min-h-[48px]"
+              >
+                <Link2 className="w-4 h-4 shrink-0" />
+                <span>{linkingCounter ? 'Linking Counter Phone...' : 'Link Counter Phone & Start Speaker'}</span>
+              </button>
+            </form>
+          </div>
+        ) : (
+        <>
         {/* Clean 2-step indicator (unboxed text, zero pills) */}
         <div className="flex items-center gap-2.5 text-xs text-slate-500 mb-6">
           <span className={step === 'details' ? 'font-semibold text-slate-900' : 'text-emerald-700 font-medium'}>
@@ -451,7 +626,7 @@ export function SellerRegistrationView({
                   Complete verification with a live ₹1 QR check to activate your <strong>15-day free trial</strong> of instant UPI voice alerts.
                 </p>
 
-                <form onSubmit={handleProceedToVerify} className="space-y-4">
+                <form onSubmit={(e) => void handleProceedToVerify(e)} className="space-y-4">
                   <div>
                     <label htmlFor="reg-mobile" className="block text-xs font-semibold text-slate-700 mb-1.5">
                       Mobile Number
@@ -523,11 +698,14 @@ export function SellerRegistrationView({
                       id="reg-upi"
                       type="text"
                       required
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       maxLength={VALIDATION.UPI_ID_MAX}
                       value={upiId}
-                      onChange={(e) => setUpiId(e.target.value)}
+                      onChange={(e) => setUpiId(e.target.value.toLowerCase())}
                       placeholder="e.g. 9876543210@ybl or myshop@okaxis"
-                      className="w-full px-3.5 py-3 font-mono text-base text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-emerald-600"
+                      className="w-full px-3.5 py-3 font-mono text-base lowercase text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-emerald-600"
                     />
                     <div className="flex flex-wrap items-center gap-1.5 mt-2">
                       {UPI_HANDLES.map((handle) => (
@@ -595,9 +773,10 @@ export function SellerRegistrationView({
                   <div className="pt-2">
                     <button
                       type="submit"
-                      className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 transition-colors whitespace-nowrap cursor-pointer min-h-[48px]"
+                      disabled={checkingUpi}
+                      className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer min-h-[48px]"
                     >
-                      <span>Verify UPI ID with ₹1 QR</span>
+                      <span>{checkingUpi ? 'Checking UPI ID...' : 'Verify UPI ID with ₹1 QR'}</span>
                       <ArrowRight className="w-4 h-4" />
                     </button>
                   </div>
@@ -867,6 +1046,8 @@ export function SellerRegistrationView({
               </div>
             </section>
           </div>
+        )}
+        </>
         )}
       </main>
     </div>

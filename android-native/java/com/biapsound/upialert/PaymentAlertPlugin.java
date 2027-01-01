@@ -6,6 +6,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
@@ -54,6 +55,10 @@ import java.lang.ref.WeakReference;
         @Permission(
             alias = "sms",
             strings = { Manifest.permission.RECEIVE_SMS }
+        ),
+        @Permission(
+            alias = "notifications",
+            strings = { Manifest.permission.POST_NOTIFICATIONS }
         )
     }
 )
@@ -287,14 +292,39 @@ public class PaymentAlertPlugin extends Plugin {
 
         boolean hasPermission = isNotificationListenerEnabled(ctx);
         boolean hasSmsPermission = isSmsReceivePermissionGranted(ctx);
+        boolean hasNotificationPermission = isPostNotificationsPermissionGranted(ctx);
         if (hasPermission) {
             PaymentNotificationListenerService.requestRebindIfNeeded(ctx);
+        }
+
+        long appVersionCode = 1L;
+        String appVersionName = "1.0.0";
+        try {
+            PackageInfo pkgInfo = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            if (pkgInfo != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    appVersionCode = pkgInfo.getLongVersionCode();
+                } else {
+                    @SuppressWarnings("deprecation")
+                    int legacyCode = pkgInfo.versionCode;
+                    appVersionCode = legacyCode;
+                }
+                if (pkgInfo.versionName != null && !pkgInfo.versionName.trim().isEmpty()) {
+                    appVersionName = pkgInfo.versionName.trim();
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back to default version metadata
         }
 
         JSObject ret = new JSObject();
         ret.put("isNativeAndroid", true);
         ret.put("hasPermission", hasPermission);
         ret.put("hasSmsPermission", hasSmsPermission);
+        ret.put("hasNotificationPermission", hasNotificationPermission);
+        ret.put("androidSdkInt", Build.VERSION.SDK_INT);
+        ret.put("appVersionCode", appVersionCode);
+        ret.put("appVersionName", appVersionName);
         ret.put("serviceConnected", PaymentNotificationListenerService.isListenerConnected());
         ret.put("lastReaderEvent", PaymentNotificationListenerService.getLastReaderEvent());
         ret.put("lastSmsEvent", SmsPaymentBroadcastReceiver.getLastSmsEvent());
@@ -303,6 +333,32 @@ public class PaymentAlertPlugin extends Plugin {
         ret.put("allowBankSms", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true));
         ret.put("pendingCount", pendingCount);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openExternalUrl(PluginCall call) {
+        String url = call.getString("url", "");
+        if (url == null) url = "";
+        url = url.trim();
+        boolean isUpi = url.startsWith("upi://");
+        if (!url.startsWith("https://") && !url.startsWith("market://") && !isUpi) {
+            call.reject("Valid HTTPS, Play Store, or UPI URL is required.");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            if (isUpi) {
+                Intent chooser = Intent.createChooser(intent, "Pay with UPI App");
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(chooser);
+            } else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(intent);
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Unable to open external app: " + e.getMessage());
+        }
     }
 
     @PluginMethod
@@ -326,12 +382,57 @@ public class PaymentAlertPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT < 33 || isPostNotificationsPermissionGranted(getContext())) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            call.resolve(ret);
+            return;
+        }
+        requestPermissionForAlias("notifications", call, "notificationPermissionCallback");
+    }
+
+    @PermissionCallback
+    private void notificationPermissionCallback(PluginCall call) {
+        boolean granted =
+            Build.VERSION.SDK_INT < 33 ||
+            getPermissionState("notifications") == PermissionState.GRANTED ||
+            isPostNotificationsPermissionGranted(getContext());
+        JSObject ret = new JSObject();
+        ret.put("granted", granted);
+        call.resolve(ret);
+    }
+
+    private boolean isPostNotificationsPermissionGranted(Context context) {
+        if (context == null) return false;
+        if (Build.VERSION.SDK_INT < 33) return true;
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED;
+    }
+
     private boolean isSmsReceivePermissionGranted(Context context) {
         if (context == null) return false;
         return ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECEIVE_SMS
         ) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @PluginMethod
+    public void openAppInfoSettings(PluginCall call) {
+        try {
+            Context ctx = getContext();
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.fromParts("package", ctx.getPackageName(), null));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Unable to open Android App Info settings: " + e.getMessage());
+        }
     }
 
     @PluginMethod
@@ -771,6 +872,7 @@ public class PaymentAlertPlugin extends Plugin {
                     ret.put("ok", true);
                     ret.put("phrase", plan.phrase);
                     ret.put("resolvedLanguage", plan.resolvedLanguage);
+                    ret.put("usedFallbackEnglish", plan.usedFallbackEnglish);
                     call.resolve(ret);
                 }
             };

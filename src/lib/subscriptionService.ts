@@ -13,10 +13,16 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
-import { normalizeMobileNumber, normalizeProfile } from './merchantService';
 import {
+  buildCounterStateWritePayload,
+  normalizeMobileNumber,
+  normalizeProfile,
+} from './merchantService';
+import {
+  DEFAULT_APP_VERSION_CONFIG,
   DEFAULT_SUBSCRIPTION_CONFIG,
   VALIDATION,
+  type AppVersionConfig,
   type MerchantProfile,
   type PrepaidPlanCode,
   type RechargeRequest,
@@ -24,6 +30,7 @@ import {
 } from '../types';
 
 const CONFIG_DOC_PATH = 'appConfig/subscription';
+const VERSION_CONFIG_DOC_PATH = 'appConfig/version';
 const DAY_MS = 86_400_000;
 
 function generateRequestId(): string {
@@ -48,6 +55,10 @@ export function normalizeSubscriptionConfig(
       typeof raw?.upiPaymentEnabled === 'boolean'
         ? raw.upiPaymentEnabled
         : DEFAULT_SUBSCRIPTION_CONFIG.upiPaymentEnabled,
+    autoApproveUtrEnabled:
+      typeof raw?.autoApproveUtrEnabled === 'boolean'
+        ? raw.autoApproveUtrEnabled
+        : DEFAULT_SUBSCRIPTION_CONFIG.autoApproveUtrEnabled,
     billingUpiId:
       typeof raw?.billingUpiId === 'string'
         ? raw.billingUpiId.trim()
@@ -127,6 +138,7 @@ export async function saveSubscriptionConfig(
     await setDoc(doc(db, 'appConfig', 'subscription'), {
       prepaidEnabled: Boolean(input.prepaidEnabled),
       upiPaymentEnabled: Boolean(input.upiPaymentEnabled),
+      autoApproveUtrEnabled: Boolean(input.autoApproveUtrEnabled),
       billingUpiId,
       billingPayeeName,
       billingNote,
@@ -138,6 +150,105 @@ export async function saveSubscriptionConfig(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, CONFIG_DOC_PATH);
+  }
+}
+
+export function normalizeAppVersionConfig(
+  raw?: Partial<AppVersionConfig> | null
+): AppVersionConfig {
+  const minVersionCode =
+    typeof raw?.minVersionCode === 'number' &&
+    Number.isFinite(raw.minVersionCode) &&
+    raw.minVersionCode >= VALIDATION.VERSION_CODE_MIN
+      ? Math.min(VALIDATION.VERSION_CODE_MAX, Math.floor(raw.minVersionCode))
+      : DEFAULT_APP_VERSION_CONFIG.minVersionCode;
+
+  const latestVersionName =
+    typeof raw?.latestVersionName === 'string' && raw.latestVersionName.trim()
+      ? raw.latestVersionName.trim().slice(0, VALIDATION.VERSION_NAME_MAX)
+      : DEFAULT_APP_VERSION_CONFIG.latestVersionName;
+
+  const updateUrl =
+    typeof raw?.updateUrl === 'string'
+      ? raw.updateUrl.trim().slice(0, VALIDATION.UPDATE_URL_MAX)
+      : DEFAULT_APP_VERSION_CONFIG.updateUrl;
+
+  const updateMessage =
+    typeof raw?.updateMessage === 'string'
+      ? raw.updateMessage.slice(0, VALIDATION.UPDATE_MESSAGE_MAX)
+      : DEFAULT_APP_VERSION_CONFIG.updateMessage;
+
+  return {
+    enforceMinVersion:
+      typeof raw?.enforceMinVersion === 'boolean'
+        ? raw.enforceMinVersion
+        : DEFAULT_APP_VERSION_CONFIG.enforceMinVersion,
+    minVersionCode,
+    latestVersionName,
+    updateUrl,
+    updateMessage,
+    updatedAt: raw?.updatedAt ?? null,
+  };
+}
+
+export function subscribeToAppVersionConfig(
+  onData: (config: AppVersionConfig) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'appConfig', 'version'),
+    (snap) => {
+      if (snap.exists()) {
+        onData(normalizeAppVersionConfig(snap.data() as Partial<AppVersionConfig>));
+      } else {
+        onData(normalizeAppVersionConfig(null));
+      }
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, VERSION_CONFIG_DOC_PATH);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function saveAppVersionConfig(
+  input: Omit<AppVersionConfig, 'updatedAt'>
+): Promise<void> {
+  const minVersionCode = Math.floor(Number(input.minVersionCode) || 1);
+  if (
+    !Number.isFinite(minVersionCode) ||
+    minVersionCode < VALIDATION.VERSION_CODE_MIN ||
+    minVersionCode > VALIDATION.VERSION_CODE_MAX
+  ) {
+    throw new Error('Minimum required build number must be between 1 and 999999.');
+  }
+
+  const latestVersionName = input.latestVersionName.trim().slice(0, VALIDATION.VERSION_NAME_MAX);
+  if (!latestVersionName || !VALIDATION.VERSION_NAME_REGEX.test(latestVersionName)) {
+    throw new Error('Enter a valid version name such as 1.0.0 or 1.2.0.');
+  }
+
+  const updateUrl = input.updateUrl.trim().slice(0, VALIDATION.UPDATE_URL_MAX);
+  if (updateUrl && !VALIDATION.UPDATE_URL_REGEX.test(updateUrl)) {
+    throw new Error('Update link must start with https:// (for example your Google Play Store link).');
+  }
+
+  const updateMessage = input.updateMessage.trim().slice(0, VALIDATION.UPDATE_MESSAGE_MAX);
+
+  try {
+    await setDoc(doc(db, 'appConfig', 'version'), {
+      enforceMinVersion: Boolean(input.enforceMinVersion),
+      minVersionCode,
+      latestVersionName,
+      updateUrl,
+      updateMessage,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, VERSION_CONFIG_DOC_PATH);
   }
 }
 
@@ -319,6 +430,15 @@ export async function approveRechargeRequest(
       subscriptionPlanLabel: planLabel,
       updatedAt: serverTimestamp(),
     });
+    batch.set(
+      doc(db, 'merchants', request.sellerId, 'counterState', 'live'),
+      buildCounterStateWritePayload(request.sellerId, {
+        ...existingMerchant,
+        subscriptionStatus: 'active',
+        subscriptionValidUntilMs: nextValidUntilMs,
+        subscriptionPlanLabel: planLabel,
+      })
+    );
     await batch.commit();
     return nextValidUntilMs;
   } catch (error) {
@@ -366,12 +486,23 @@ export async function ownerGrantSellerValidity(
       VALIDATION.PLAN_LABEL_MAX
     );
 
-    await updateDoc(merchantRef, {
+    const batch = writeBatch(db);
+    batch.update(merchantRef, {
       subscriptionStatus: 'active',
       subscriptionValidUntilMs: nextValidUntilMs,
       subscriptionPlanLabel: resolvedLabel,
       updatedAt: serverTimestamp(),
     });
+    batch.set(
+      doc(db, 'merchants', sellerId, 'counterState', 'live'),
+      buildCounterStateWritePayload(sellerId, {
+        ...existingMerchant,
+        subscriptionStatus: 'active',
+        subscriptionValidUntilMs: nextValidUntilMs,
+        subscriptionPlanLabel: resolvedLabel,
+      })
+    );
+    await batch.commit();
     return nextValidUntilMs;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -383,13 +514,34 @@ export async function ownerRevokeSellerValidity(
   mode: 'inactive' | 'suspended' = 'inactive'
 ): Promise<void> {
   const path = `merchants/${sellerId}`;
+  const merchantRef = doc(db, 'merchants', sellerId);
+  const nextLabel = mode === 'suspended' ? 'Suspended by Owner' : 'Expired';
+
   try {
-    await updateDoc(doc(db, 'merchants', sellerId), {
+    const snap = await getDoc(merchantRef);
+    const existingMerchant = snap.exists()
+      ? normalizeProfile(snap.data() as Partial<MerchantProfile>, sellerId)
+      : null;
+
+    const batch = writeBatch(db);
+    batch.update(merchantRef, {
       subscriptionStatus: mode,
       subscriptionValidUntilMs: 0,
-      subscriptionPlanLabel: mode === 'suspended' ? 'Suspended by Owner' : 'Expired',
+      subscriptionPlanLabel: nextLabel,
       updatedAt: serverTimestamp(),
     });
+    if (existingMerchant) {
+      batch.set(
+        doc(db, 'merchants', sellerId, 'counterState', 'live'),
+        buildCounterStateWritePayload(sellerId, {
+          ...existingMerchant,
+          subscriptionStatus: mode,
+          subscriptionValidUntilMs: 0,
+          subscriptionPlanLabel: nextLabel,
+        })
+      );
+    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

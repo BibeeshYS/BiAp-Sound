@@ -126,17 +126,44 @@ if (!manifest.includes('android:scheme="biapsound"')) {
 fs.writeFileSync(manifestPath, manifest, 'utf8');
 console.log('Patched AndroidManifest.xml with PaymentNotificationListenerService, SmsPaymentBroadcastReceiver, TTS queries, and auth deep link.');
 
-// 3. Add Google Play Services Auth dependency for 1-tap SIM Phone Number Hint picker
+// 3. Add Google Play Services Auth dependency & sync versionCode/versionName from app-version.json
 const buildGradlePath = path.join(root, 'android', 'app', 'build.gradle');
+const appVersionPath = path.join(root, 'app-version.json');
 if (fs.existsSync(buildGradlePath)) {
   let gradle = fs.readFileSync(buildGradlePath, 'utf8');
+  let gradleChanged = false;
+
   if (!gradle.includes('play-services-auth')) {
     gradle = gradle.replace(
       /dependencies\s*\{/,
       `dependencies {\n    implementation "com.google.android.gms:play-services-auth:21.3.0"`
     );
-    fs.writeFileSync(buildGradlePath, gradle, 'utf8');
+    gradleChanged = true;
     console.log('Added com.google.android.gms:play-services-auth:21.3.0 to android/app/build.gradle.');
+  }
+
+  if (fs.existsSync(appVersionPath)) {
+    try {
+      const versionMeta = JSON.parse(fs.readFileSync(appVersionPath, 'utf8'));
+      const vCode = Math.max(1, Math.floor(Number(versionMeta.versionCode) || 1));
+      const vName = String(versionMeta.versionName || '1.0.0').replace(/"/g, '').trim() || '1.0.0';
+
+      const nextGradle = gradle
+        .replace(/versionCode\s+\d+/, `versionCode ${vCode}`)
+        .replace(/versionName\s+"[^"]*"/, `versionName "${vName}"`);
+
+      if (nextGradle !== gradle) {
+        gradle = nextGradle;
+        gradleChanged = true;
+      }
+      console.log(`Synced Android build version: versionCode=${vCode}, versionName="${vName}"`);
+    } catch (err) {
+      console.warn('Warning: could not parse app-version.json:', err);
+    }
+  }
+
+  if (gradleChanged) {
+    fs.writeFileSync(buildGradlePath, gradle, 'utf8');
   }
 }
 

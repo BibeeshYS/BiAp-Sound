@@ -1,4 +1,5 @@
 import type { CreatePaymentInput } from '../types';
+import { formatPayerNameForSpeech } from './voiceEngine';
 
 export interface ParsedUpiNotification {
   amount: number;
@@ -141,11 +142,7 @@ export function verifyReceivedSms(
       if (match[1]) {
         const cleaned = match[1].replace(/\s+/g, ' ').trim();
         if (cleaned.length >= 2 && !INVALID_PAYER_TOKENS.test(cleaned)) {
-          payerName = cleaned
-            .split(' ')
-            .map((part) => (part ? part[0].toUpperCase() + part.slice(1).toLowerCase() : ''))
-            .join(' ')
-            .slice(0, 60);
+          payerName = formatPayerNameForSpeech(cleaned).slice(0, 60);
           break;
         }
       }

@@ -16,14 +16,24 @@ import {
   Share2,
   BellRing,
   Settings,
+  CalendarClock,
+  Smartphone,
+  Unlink,
+  Sun,
 } from 'lucide-react';
 import {
   VOICE_LANGUAGES,
+  canSellerRecharge,
   formatMoney,
   formatTimestamp,
+  formatValidityDate,
+  getRemainingValidityDays,
+  hasActiveValidity,
+  isFreeTrialPlan,
   type CreatePaymentInput,
   type MerchantProfile,
   type PaymentRecord,
+  type SubscriptionConfig,
   type VoiceLanguageCode,
 } from '../types';
 import {
@@ -31,7 +41,7 @@ import {
   toCreatePaymentInput,
   verifyReceivedSms,
 } from '../lib/upiSmsParser';
-import type { ActiveVoiceState } from '../lib/voiceEngine';
+import { buildAnnouncementPhrase, type ActiveVoiceState } from '../lib/voiceEngine';
 import type {
   NativeAlertStatus,
   NativeVoiceTestResult,
@@ -57,6 +67,15 @@ interface SoundboxViewProps {
   onTestAlert: () => void;
   onStopAudio: () => void;
   onOpenTransactions: () => void;
+  isOwner?: boolean;
+  subscriptionConfig?: SubscriptionConfig;
+  onOpenRecharge?: () => void;
+  isCounterDevice?: boolean;
+  counterDeviceLabel?: string;
+  onUnlinkCounterDevice?: () => Promise<void>;
+  keepAwake?: boolean;
+  onToggleKeepAwake?: () => void;
+  wakeLockSupported?: boolean;
 }
 
 const WAVE_BARS = [30, 58, 86, 44, 96, 64, 78, 36, 92, 54, 72, 40, 84, 50, 68, 34];
@@ -81,9 +100,20 @@ export function SoundboxView({
   onTestAlert,
   onStopAudio,
   onOpenTransactions,
+  isOwner = false,
+  subscriptionConfig,
+  onOpenRecharge,
+  isCounterDevice = false,
+  counterDeviceLabel = 'Shop Counter Phone',
+  onUnlinkCounterDevice,
+  keepAwake = false,
+  onToggleKeepAwake,
+  wakeLockSupported = false,
 }: SoundboxViewProps) {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedUpi, setCopiedUpi] = useState<boolean>(false);
+  const [confirmUnlink, setConfirmUnlink] = useState<boolean>(false);
+  const [unlinking, setUnlinking] = useState<boolean>(false);
 
   const [smsText, setSmsText] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -144,9 +174,13 @@ export function SoundboxView({
     [smsText, existingRefs]
   );
 
-  // Handle SMS shared from Android Messages via PWA Share Target
+  // Handle SMS shared from Android Messages via PWA Share Target (owner phone only)
   useEffect(() => {
     if (!incomingSharedSms) return;
+    if (isCounterDevice) {
+      onClearSharedSms();
+      return;
+    }
     setSmsText(incomingSharedSms);
     const result = verifyReceivedSms(incomingSharedSms, existingRefs);
     onClearSharedSms();
@@ -173,7 +207,7 @@ export function SoundboxView({
     } else {
       setStatusMessage({ type: 'error', text: result.reason });
     }
-  }, [incomingSharedSms, existingRefs, onClearSharedSms, onRecordPayment]);
+  }, [incomingSharedSms, isCounterDevice, existingRefs, onClearSharedSms, onRecordPayment]);
 
   const todayStats = useMemo(() => {
     const startOfToday = new Date();
@@ -309,14 +343,19 @@ export function SoundboxView({
     img.src = qrDataUrl;
   };
 
+  const isValidityActive = hasActiveValidity(profile);
+  const remainingDays = getRemainingValidityDays(profile.subscriptionValidUntilMs);
+  const rechargeAllowedNow = canSellerRecharge(profile);
+  const onFreeTrial = isFreeTrialPlan(profile);
+
   return (
     <div className="space-y-5">
-      {/* Compact Today Summary Strip (2-col on mobile, 2-col clean bar on desktop) */}
+      {/* Compact Today Summary Strip: Verified Today + Your UPI ID + Valid Till */}
       <section
-        aria-label="Today's verified UPI summary"
-        className="bg-white border border-slate-200 rounded-2xl grid grid-cols-2 divide-x divide-slate-200"
+        aria-label="Today's verified UPI summary and subscription validity"
+        className="bg-white border border-slate-200 rounded-2xl grid grid-cols-2 sm:grid-cols-3"
       >
-        <div className="p-4 sm:p-5">
+        <div className="col-span-2 sm:col-span-1 p-4 sm:p-5 border-b sm:border-b-0 sm:border-r border-slate-200">
           <p className="text-xs font-medium text-slate-500">Verified Today</p>
           <p className="font-mono tabular-nums text-2xl sm:text-3xl font-bold text-slate-900 mt-1">
             {formatMoney(todayStats.total, 'INR')}
@@ -326,7 +365,7 @@ export function SoundboxView({
           </p>
         </div>
 
-        <div className="p-4 sm:p-5 min-w-0">
+        <div className="p-4 sm:p-5 min-w-0 border-r border-slate-200">
           <p className="text-xs font-medium text-slate-500">Your UPI ID</p>
           <p className="font-mono text-sm sm:text-base font-semibold text-slate-900 truncate mt-1.5">
             {profile.upiId}
@@ -339,6 +378,70 @@ export function SoundboxView({
             {copiedUpi ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
             <span>{copiedUpi ? 'Copied' : 'Copy UPI ID'}</span>
           </button>
+        </div>
+
+        <div className="p-4 sm:p-5 min-w-0">
+          <p className="text-xs font-medium text-slate-500 flex items-center gap-1">
+            <CalendarClock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <span>Valid Till</span>
+          </p>
+          {isOwner ? (
+            <>
+              <p className="text-sm sm:text-base font-semibold text-emerald-700 truncate mt-1.5">
+                Unlimited
+              </p>
+              <p className="text-xs text-slate-500 mt-1 truncate">Owner account</p>
+            </>
+          ) : subscriptionConfig && !subscriptionConfig.prepaidEnabled ? (
+            <>
+              <p className="text-sm sm:text-base font-semibold text-emerald-700 truncate mt-1.5">
+                Active
+              </p>
+              <p className="text-xs text-slate-500 mt-1 truncate">Free access enabled</p>
+            </>
+          ) : isValidityActive ? (
+            <>
+              <p className="font-mono text-sm sm:text-base font-semibold text-slate-900 truncate mt-1.5">
+                {formatValidityDate(profile.subscriptionValidUntilMs)}
+              </p>
+              {!isCounterDevice && rechargeAllowedNow && onOpenRecharge ? (
+                <button
+                  type="button"
+                  onClick={onOpenRecharge}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 hover:text-amber-800 mt-1.5 cursor-pointer"
+                >
+                  <span>
+                    {remainingDays}d left · Recharge
+                  </span>
+                </button>
+              ) : (
+                <p className="text-xs text-emerald-700 font-medium mt-1 truncate">
+                  {isCounterDevice
+                    ? `Shared plan · ${remainingDays}d left`
+                    : `${onFreeTrial ? 'Trial · ' : ''}${remainingDays} ${remainingDays === 1 ? 'day' : 'days'} left`}
+                </p>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="text-sm sm:text-base font-semibold text-amber-700 truncate mt-1.5">
+                Expired
+              </p>
+              {!isCounterDevice && onOpenRecharge ? (
+                <button
+                  type="button"
+                  onClick={onOpenRecharge}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 hover:text-amber-800 mt-1.5 cursor-pointer"
+                >
+                  <span>Recharge now</span>
+                </button>
+              ) : (
+                <p className="text-xs text-slate-500 mt-1 truncate">
+                  {isCounterDevice ? 'Ask owner to renew' : 'Recharge required'}
+                </p>
+              )}
+            </>
+          )}
         </div>
       </section>
 
@@ -444,9 +547,32 @@ export function SoundboxView({
                   <p className="text-xs sm:text-sm text-slate-200 bg-slate-950/70 border border-slate-800 rounded-xl px-3.5 py-2.5">
                     &ldquo;
                     {voiceState.currentPhrase ||
-                      `Received ${formatMoney(displayedAlert.amount, displayedAlert.currency)} on UPI${displayedAlert.payerName ? ` from ${displayedAlert.payerName}` : ''}.`}
+                      buildAnnouncementPhrase(
+                        {
+                          id: displayedAlert.id,
+                          amount: displayedAlert.amount,
+                          currency: displayedAlert.currency,
+                          method: displayedAlert.method,
+                          provider: displayedAlert.provider,
+                          payerName: displayedAlert.payerName,
+                          cardLast4: displayedAlert.cardLast4,
+                        },
+                        {
+                          language: profile.language,
+                          voiceRate: profile.voiceRate,
+                          voiceVolume: profile.voiceVolume,
+                          chimeStyle: profile.chimeStyle,
+                          announcePayer: profile.announcePayer,
+                          announceMethod: profile.announceMethod,
+                        }
+                      )}
                     &rdquo;
                   </p>
+                  {voiceState.fallbackNotice && (
+                    <p className="mt-2 text-xs text-amber-300 leading-relaxed">
+                      {voiceState.fallbackNotice}
+                    </p>
+                  )}
                 </>
               ) : (
                 <div className="py-3">
@@ -454,13 +580,15 @@ export function SoundboxView({
                     ₹0
                   </p>
                   <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
-                    Ready to announce verified UPI payments. Verify a received bank SMS below to play an instant voice alert.
+                    {isCounterDevice
+                      ? 'Linked to shop owner’s UPI ID. Verified payments received on the owner’s phone will sync and announce here live.'
+                      : 'Ready to announce verified UPI payments. Verify a received bank SMS below to play an instant voice alert.'}
                   </p>
                 </div>
               )}
             </div>
 
-            <div className="pt-4 border-t border-slate-800 flex items-center gap-2">
+            <div className="pt-4 border-t border-slate-800 flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 disabled={!latestPayment}
@@ -480,6 +608,23 @@ export function SoundboxView({
                 <span>Test Voice</span>
               </button>
 
+              {wakeLockSupported && onToggleKeepAwake && (
+                <button
+                  type="button"
+                  onClick={onToggleKeepAwake}
+                  aria-pressed={keepAwake}
+                  title="Prevent screen from sleeping while counter alerts are open"
+                  className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl border transition-colors whitespace-nowrap cursor-pointer min-h-[44px] ${
+                    keepAwake
+                      ? 'bg-emerald-900/60 border-emerald-600/60 text-emerald-200 hover:bg-emerald-900'
+                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  <Sun className="w-3.5 h-3.5 shrink-0" />
+                  <span>{keepAwake ? 'Awake On' : 'Keep Awake'}</span>
+                </button>
+              )}
+
               {voiceState.isSpeaking && (
                 <button
                   type="button"
@@ -493,11 +638,86 @@ export function SoundboxView({
             </div>
           </section>
 
-          {/* Automatic Android Background Payment Alerts (NotificationListenerService) */}
-          <section
-            aria-label="Automatic background payment alerts"
-            className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4"
-          >
+          {isCounterDevice ? (
+            <section
+              aria-label="Linked counter speaker details"
+              className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Counter Speaker Mode
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                    Synced live with <strong>{profile.shopName}</strong> ({profile.upiId}). No bank SIM is needed on this phone.
+                  </p>
+                </div>
+                <Smartphone className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 space-y-1.5 text-xs text-emerald-950">
+                <p className="font-semibold flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span>Linked device: {counterDeviceLabel}</span>
+                </p>
+                <p className="text-emerald-900 leading-relaxed pl-6">
+                  Each UTR is saved once across all shop phones. You can mute or change spoken language on this phone independently without affecting the shop owner&apos;s phone.
+                </p>
+              </div>
+
+              {onUnlinkCounterDevice && (
+                <div className="pt-2 border-t border-slate-100">
+                  {!confirmUnlink ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmUnlink(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-red-50 hover:text-red-700 rounded-xl transition-colors cursor-pointer min-h-[40px]"
+                    >
+                      <Unlink className="w-3.5 h-3.5" />
+                      <span>Unlink Counter Phone</span>
+                    </button>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2.5 p-3 rounded-xl bg-red-50 border border-red-200">
+                      <p className="text-xs font-medium text-red-900">
+                        Stop receiving alerts for {profile.shopName} on this phone?
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={unlinking}
+                          onClick={async () => {
+                            setUnlinking(true);
+                            try {
+                              await onUnlinkCounterDevice();
+                            } finally {
+                              setUnlinking(false);
+                              setConfirmUnlink(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                        >
+                          {unlinking ? 'Unlinking...' : 'Confirm Unlink'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUnlink(false)}
+                          className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          ) : (
+            <>
+              {/* Automatic Android Background Payment Alerts (NotificationListenerService) */}
+              <section
+                aria-label="Automatic background payment alerts"
+                className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4"
+              >
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-slate-900">
@@ -786,6 +1006,8 @@ export function SoundboxView({
               </span>
             </div>
           </section>
+            </>
+          )}
         </div>
 
         {/* Right Column (5 cols desktop): Buyer-Scannable Seller UPI QR */}
@@ -873,7 +1095,9 @@ export function SoundboxView({
           <div className="px-5 py-10 text-center">
             <p className="text-sm font-medium text-slate-900 mb-1">No verified alerts yet</p>
             <p className="text-xs text-slate-500 max-w-sm mx-auto">
-              Tap one of the sample bank SMS buttons above or paste a received UPI credit SMS to test your voice alert.
+              {isCounterDevice
+                ? 'Verified UPI credits received on the shop owner’s phone will appear and announce here automatically.'
+                : 'Tap one of the sample bank SMS buttons above or paste a received UPI credit SMS to test your voice alert.'}
             </p>
           </div>
         ) : (
