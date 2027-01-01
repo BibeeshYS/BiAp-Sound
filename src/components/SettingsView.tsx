@@ -124,6 +124,13 @@ export function SettingsView({
     return () => window.clearInterval(timer);
   }, [activePairing]);
 
+  useEffect(() => {
+    if (!activePairing) return;
+    if (linkedCounterDevices.some((device) => device.pairingCodeId === activePairing.id)) {
+      setActivePairing(null);
+    }
+  }, [activePairing, linkedCounterDevices]);
+
   const handleGenerateCode = async () => {
     if (!onGeneratePairingCode) return;
     setCounterError(null);
@@ -298,7 +305,10 @@ export function SettingsView({
       return;
     }
 
-    const parsedMin = Number(minAlertAmount) || 0;
+    const parsedMin = Number(minAlertAmount);
+    const safeMinAlert = Number.isFinite(parsedMin)
+      ? Math.max(0, Math.min(VALIDATION.MIN_ALERT_MAX, parsedMin))
+      : 0;
     setSaving(true);
     try {
       await onSaveProfile({
@@ -313,7 +323,7 @@ export function SettingsView({
         chimeStyle,
         announcePayer,
         announceMethod,
-        minAlertAmount: Math.max(0, parsedMin),
+        minAlertAmount: safeMinAlert,
       });
       setSavedNotice(true);
       window.setTimeout(() => setSavedNotice(false), 3000);

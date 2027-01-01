@@ -22,7 +22,7 @@ export type SmsVerificationResult =
     };
 
 const CREDIT_KEYWORDS =
-  /\b(credited|received|credit\s+alert|credit\s+(?:by|of|for|to|rs\.?|inr|₹)|has\s+a\s+credit|deposited|paid\s+you|paid\s+to\s+you|sent\s+you|sent\s+to\s+you|added\s+to\s+your|transferred\s+to\s+your|cr\.?\s+(?:by|to|of|rs\.?|inr|₹|\d)|money\s+transfer\s*[:\-]\s*(?:rs\.?|inr|₹))\b/i;
+  /\b(credited|received|credit\s*(?:alert|by|of|for|to|with|in|:|rs\.?|inr\.?|₹)|has\s+a\s+credit|deposited|paid\s+you|paid\s+to\s+you|sent\s+you|sent\s+to\s+you|added\s+to\s+your|settled\s+to\s+your|transferred\s+to\s+your|cr\.?(?:\s+(?:by|to|of|with|for|in|rs\.?|inr\.?|₹|\d)|\s*[:\-]\s*(?:rs\.?|inr\.?|₹|\d))|upi[\s\-]*cr\b|money\s+transfer\s*[:\-]\s*(?:rs\.?|inr\.?|₹))/i;
 
 const HARD_DEBIT_KEYWORDS =
   /\b(debited|withdrawn|spent|purchase\s+of|deducted|you\s+paid|you\s+sent|dr\.?\s+from|auto-?pay\s+debited|collect\s+request|has\s+requested|requesting\s+money|payment\s+declined|transaction\s+declined|payment\s+failed|transaction\s+failed|has\s+been\s+reversed|is\s+reversed|was\s+reversed)\b/i;
@@ -30,24 +30,29 @@ const HARD_DEBIT_KEYWORDS =
 const SOFT_OUTGOING_KEYWORDS =
   /\b(?:paid\s+to|sent\s+to|transferred\s+to)\s+(?!your\b|you\b|a\/c\b|acct\b)/i;
 
-const OTP_KEYWORDS = /\b(otp|one[\s-]+time\s+password|verification\s+code|do\s+not\s+share|login\s+code|passcode)\b/i;
+const STRICT_OTP_KEYWORDS =
+  /\b(one[\s-]+time\s+password|verification\s+code|login\s+code|passcode|your\s+otp\s+(?:is|for)|otp\s+(?:is|for|to)\b|\bis\s+your\s+otp\b|use\s+otp\b|enter\s+otp\b|otp\s*[:\-]\s*\d{4,8}|pin\s+is\s+\d|cvv\s+is)\b/i;
+
+const SOFT_OTP_KEYWORDS = /\b(otp|do\s+not\s+share|never\s+share|pin\s+is|cvv)\b/i;
 
 const UPI_SIGNALS = /\b(upi|vpa|utr|gpay|google\s*pay|phonepe|paytm|bhim|cred|imps|neft)\b|@[a-z]{2,}/i;
 
 const BALANCE_TAIL_PATTERN =
-  /(?:\b(?:avl\.?|avail\.?|available|total|clear|closing|curr(?:ent)?)\s*bal(?:ance)?|\bavlbal|\bbal(?:ance)?\s*(?:is|:|-|rs\.?|inr|₹)).*$/i;
+  /(?:\b(?:avl\.?|avail\.?|available|total|clear|closing|curr(?:ent)?)\s*bal(?:ance)?|\bavlbal|\bbal(?:ance)?\s*(?:is|:|-|rs\.?|inr\.?|₹)).*$/i;
 
 const AMOUNT_PATTERNS = [
-  /(?:rs\.?|inr|₹)\s*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
-  /(?:credited|received|deposited|paid\s+you|sent\s+you|cr\.?)\s+(?:(?:by|with|of|for)\s+)?(?:rs\.?|inr|₹)?\s*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
-  /([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)\s*(?:rs\.?|inr|rupees?|₹)/i,
+  /(?:rs\.?|inr\.?|₹)[:\s]*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
+  /(?:credited|received|deposited|paid\s+you|sent\s+you|cr\.?)\s+(?:(?:by|with|of|for)\s+)?(?:rs\.?|inr\.?|₹)?[:\s]*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
+  /([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)\s*(?:rs\.?|inr\.?|rupees?|₹)/i,
 ];
 
 const UTR_PATTERNS = [
-  /(?:utr|upi\s*ref(?:\.?\s*no\.?)?|ref(?:\.?\s*no\.?|\s*id)?|refno|rrn|txn\s*id)[:\s#\-]*([a-zA-Z0-9]{8,24})/i,
-  /\bupi[/\-]([0-9]{10,20})\b/i,
+  /(?:utr|upi\s*ref(?:\.?\s*(?:no|id)\.?)?|ref(?:\.?\s*(?:no|id)\.?)?|refno|rrn|txn\s*(?:id|ref))[:\s#\-]*([a-zA-Z0-9]{8,24})/i,
+  /\b(?:upi|imps)(?:[/\-:]+(?:p2a|p2m|p2p|cr|dr))?[/\-:]+([0-9]{10,20})\b/i,
   /\b([0-9]{12})\b/,
 ];
+
+const HELPLINE_BEFORE_PATTERN = /(?:call|dial|helpline|toll[\s-]?free|sms|contact|ph|tel|\+91)\s*[:\-]?\s*$/i;
 
 const PAYER_GLOBAL_PATTERNS = [
   /\bfrom\s+(?:vpa\s+)?([a-zA-Z][a-zA-Z\s.]{1,36}?)(?:\s+(?:on|via|ref|refno|utr|upi|to|in|at|for|using|with)\b|[.,\n]|$)/gi,
@@ -95,7 +100,7 @@ export function verifyReceivedSms(
     return { status: 'rejected', reason: 'Paste or share a received bank or UPI SMS to verify.' };
   }
 
-  if (OTP_KEYWORDS.test(text)) {
+  if (STRICT_OTP_KEYWORDS.test(text)) {
     return {
       status: 'rejected',
       reason: 'OTP / verification SMS detected — not a received payment.',
@@ -120,6 +125,12 @@ export function verifyReceivedSms(
   }
 
   if (!hasCredit) {
+    if (SOFT_OTP_KEYWORDS.test(text)) {
+      return {
+        status: 'rejected',
+        reason: 'OTP / verification SMS detected — not a received payment.',
+      };
+    }
     return {
       status: 'rejected',
       reason: 'Could not verify credit confirmation (missing "credited" or "received").',
@@ -130,6 +141,12 @@ export function verifyReceivedSms(
   const amount = extractAmountFromText(withoutBalance) || extractAmountFromText(text);
 
   if (amount <= 0) {
+    if (SOFT_OTP_KEYWORDS.test(text)) {
+      return {
+        status: 'rejected',
+        reason: 'OTP / verification SMS detected — not a received payment.',
+      };
+    }
     return {
       status: 'rejected',
       reason: 'No valid rupee amount found in this SMS.',
@@ -151,15 +168,25 @@ export function verifyReceivedSms(
   }
 
   let referenceId = '';
-  for (const regex of UTR_PATTERNS) {
+  for (let i = 0; i < UTR_PATTERNS.length; i++) {
+    const regex = UTR_PATTERNS[i];
     const match = text.match(regex);
     if (match?.[1] && /\d/.test(match[1])) {
+      if (i === UTR_PATTERNS.length - 1 && typeof match.index === 'number') {
+        const prefix = text.slice(Math.max(0, match.index - 20), match.index);
+        if (HELPLINE_BEFORE_PATTERN.test(prefix)) {
+          continue;
+        }
+      }
       referenceId = match[1].replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
       break;
     }
   }
 
-  if (referenceId && existingReferenceIds.has(referenceId)) {
+  if (
+    referenceId &&
+    (existingReferenceIds.has(referenceId) || existingReferenceIds.has(referenceId.toUpperCase()))
+  ) {
     return {
       status: 'rejected',
       reason: `Duplicate SMS blocked — UTR ${referenceId} was already verified and announced.`,

@@ -38,11 +38,32 @@ export async function generateCounterPairingCode(
   merchantId: string,
   profile: MerchantProfile
 ): Promise<CounterPairing> {
-  const code = generateSixDigitCode();
-  const codeId = `PAIR_${code}`;
-  const expiresAtMs = Date.now() + COUNTER_PAIRING_TTL_MS;
   const shopName = (profile.shopName || 'My Shop').trim().slice(0, VALIDATION.SHOP_NAME_MAX);
   const upiId = normalizeUpiId(profile.upiId || '').slice(0, VALIDATION.UPI_ID_MAX);
+
+  let code = '';
+  let codeId = '';
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const candidate = generateSixDigitCode();
+    const candidateId = `PAIR_${candidate}`;
+    try {
+      const existing = await getDoc(doc(db, 'counterPairings', candidateId));
+      if (!existing.exists()) {
+        code = candidate;
+        codeId = candidateId;
+        break;
+      }
+    } catch {
+      code = candidate;
+      codeId = candidateId;
+      break;
+    }
+  }
+  if (!code || !codeId) {
+    throw new Error('Unable to reserve a unique 6-digit pairing code. Please tap Generate again.');
+  }
+
+  const expiresAtMs = Date.now() + COUNTER_PAIRING_TTL_MS;
   const path = `counterPairings/${codeId}`;
 
   try {
@@ -132,31 +153,64 @@ export async function redeemCounterPairingCode(
   const linkRef = doc(db, 'counterLinks', counterUid);
 
   try {
+    const [existingDeviceSnap, existingLinkSnap] = await Promise.all([
+      getDoc(deviceRef),
+      getDoc(linkRef),
+    ]);
+
+    const previousMerchantId = existingLinkSnap.exists()
+      ? ((existingLinkSnap.data() as Partial<CounterLink>).merchantId || '')
+      : '';
+
     const batch = writeBatch(db);
-    batch.set(deviceRef, {
-      merchantId: pairing.merchantId,
-      counterUid,
-      deviceLabel,
-      counterEmail: cleanEmail,
-      pairingCodeId: codeId,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    if (existingDeviceSnap.exists()) {
+      batch.update(deviceRef, {
+        deviceLabel,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(deviceRef, {
+        merchantId: pairing.merchantId,
+        counterUid,
+        deviceLabel,
+        counterEmail: cleanEmail,
+        pairingCodeId: codeId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
     batch.update(pairingRef, {
       used: true,
       usedByUid: counterUid,
       updatedAt: serverTimestamp(),
     });
-    batch.set(linkRef, {
-      counterUid,
-      merchantId: pairing.merchantId,
-      shopName: pairing.shopName,
-      upiId: pairing.upiId,
-      deviceLabel,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    if (existingLinkSnap.exists()) {
+      batch.update(linkRef, {
+        merchantId: pairing.merchantId,
+        shopName: pairing.shopName,
+        upiId: pairing.upiId,
+        deviceLabel,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(linkRef, {
+        counterUid,
+        merchantId: pairing.merchantId,
+        shopName: pairing.shopName,
+        upiId: pairing.upiId,
+        deviceLabel,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
     await batch.commit();
+
+    // Release the previous shop's counter slot if this phone switched from Shop A to Shop B
+    if (previousMerchantId && previousMerchantId !== pairing.merchantId) {
+      await deleteDoc(doc(db, 'merchants', previousMerchantId, 'counterDevices', counterUid)).catch(
+        () => {}
+      );
+    }
 
     return {
       counterUid,

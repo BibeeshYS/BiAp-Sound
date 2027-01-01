@@ -176,8 +176,11 @@ export function TransactionsView({
       'Note',
     ];
     const escapeCell = (val: string | number) => {
-      const str = String(val ?? '');
-      if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+      let str = String(val ?? '');
+      if (typeof val === 'string' && /^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`;
+      }
+      if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
         return `"${str.replace(/"/g, '""')}"`;
       }
       return str;
@@ -201,7 +204,8 @@ export function TransactionsView({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${profile.shopName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-payments.csv`;
+    const safeSlug = profile.shopName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'biap-sound';
+    link.download = `${safeSlug}-payments.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

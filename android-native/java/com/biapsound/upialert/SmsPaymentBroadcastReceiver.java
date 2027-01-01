@@ -27,21 +27,70 @@ public class SmsPaymentBroadcastReceiver extends BroadcastReceiver {
         return lastSmsEvent;
     }
 
+    public static String getLastSmsEvent(Context context) {
+        if (!"waiting".equals(lastSmsEvent)) {
+            return lastSmsEvent;
+        }
+        if (context == null) return lastSmsEvent;
+        try {
+            SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(
+                PaymentNotificationListenerService.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            return prefs.getString(PaymentNotificationListenerService.KEY_LAST_SMS_EVENT, lastSmsEvent);
+        } catch (Exception ignored) {
+            return lastSmsEvent;
+        }
+    }
+
+    public static void recordLastSmsEvent(Context context, String event) {
+        String safe = (event == null || event.trim().isEmpty()) ? "waiting" : event.trim();
+        lastSmsEvent = safe;
+        if (context != null) {
+            try {
+                context.getApplicationContext()
+                    .getSharedPreferences(
+                        PaymentNotificationListenerService.PREFS_NAME,
+                        Context.MODE_PRIVATE
+                    )
+                    .edit()
+                    .putString(PaymentNotificationListenerService.KEY_LAST_SMS_EVENT, safe)
+                    .apply();
+            } catch (Exception ignored) {
+                // Best-effort persistence
+            }
+        }
+    }
+
     @Override
     public void onReceive(Context context, Intent intent) {
         if (context == null || intent == null) return;
         if (!Telephony.Sms.Intents.SMS_RECEIVED_ACTION.equals(intent.getAction())) return;
 
-        SharedPreferences prefs = context.getSharedPreferences(
+        Context appCtx = context.getApplicationContext();
+        SharedPreferences prefs = appCtx.getSharedPreferences(
             PaymentNotificationListenerService.PREFS_NAME,
             Context.MODE_PRIVATE
         );
+
         boolean allowBankSms = prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true);
-        if (!PaymentNotificationListenerService.isValidityActiveLocally(prefs) || !allowBankSms) return;
-        PaymentNotificationListenerService.maybePostBackgroundExpiryReminder(context.getApplicationContext(), prefs);
+        if (!allowBankSms) {
+            recordLastSmsEvent(appCtx, "paused_bank_sms_off");
+            return;
+        }
+
+        String blockReason = PaymentNotificationListenerService.getValidityBlockReason(prefs);
+        if (blockReason != null) {
+            recordLastSmsEvent(appCtx, blockReason);
+            return;
+        }
+        PaymentNotificationListenerService.maybePostBackgroundExpiryReminder(appCtx, prefs);
 
         SmsMessage[] messages = Telephony.Sms.Intents.getMessagesFromIntent(intent);
-        if (messages == null || messages.length == 0) return;
+        if (messages == null || messages.length == 0) {
+            recordLastSmsEvent(appCtx, "empty_pdu");
+            return;
+        }
 
         String sender = "";
         long timestamp = System.currentTimeMillis();
@@ -71,7 +120,10 @@ public class SmsPaymentBroadcastReceiver extends BroadcastReceiver {
         }
 
         String fullBody = bodyBuilder.toString().trim();
-        if (fullBody.isEmpty()) return;
+        if (fullBody.isEmpty()) {
+            recordLastSmsEvent(appCtx, "empty_body:" + sender);
+            return;
+        }
 
         PaymentNotificationParser.ParseOutcome outcome = PaymentNotificationParser.parseWithReason(
             "sms_broadcast",
@@ -84,28 +136,28 @@ public class SmsPaymentBroadcastReceiver extends BroadcastReceiver {
 
         PaymentNotificationParser.ParsedPayment parsed = outcome.payment;
         if (parsed == null) {
-            lastSmsEvent = outcome.reason;
+            recordLastSmsEvent(appCtx, outcome.reason);
             return;
         }
 
         float minAmount = prefs.getFloat(PaymentNotificationListenerService.KEY_MIN_AMOUNT, 1.0f);
         if (parsed.amount < minAmount) {
-            lastSmsEvent = "below_min_amount";
+            recordLastSmsEvent(appCtx, "below_min_amount:" + parsed.amount);
             return;
         }
 
         PaymentVoiceAnnouncer.DedupAction dedupAction = PaymentVoiceAnnouncer.evaluateDuplicate(parsed);
         if (dedupAction == PaymentVoiceAnnouncer.DedupAction.DROP_DUPLICATE) {
-            lastSmsEvent = "duplicate";
+            recordLastSmsEvent(appCtx, "duplicate:" + parsed.amount);
             return;
         }
         if (dedupAction == PaymentVoiceAnnouncer.DedupAction.SILENT_UTR_ONLY) {
-            lastSmsEvent = "utr_captured_" + parsed.amount;
-            PaymentVoiceAnnouncer.deliverSilently(context, parsed, timestamp);
+            recordLastSmsEvent(appCtx, "utr_captured:" + parsed.amount);
+            PaymentVoiceAnnouncer.deliverSilently(appCtx, parsed, timestamp);
             return;
         }
 
-        lastSmsEvent = "matched_" + parsed.amount;
+        recordLastSmsEvent(appCtx, "matched:" + parsed.amount + " (" + sender + ")");
         final PendingResult pendingResult = goAsync();
         final boolean[] finished = new boolean[] { false };
         final Handler safetyHandler = new Handler(Looper.getMainLooper());
@@ -119,14 +171,14 @@ public class SmsPaymentBroadcastReceiver extends BroadcastReceiver {
                 }
             }
         };
-        // Hard safety ceiling well under Android's 10s BroadcastReceiver ANR limit
-        safetyHandler.postDelayed(finishOnce, 7_500L);
+        // Hard safety ceiling safely under Android's 10s BroadcastReceiver ANR limit
+        safetyHandler.postDelayed(finishOnce, 9_000L);
 
         PaymentVoiceAnnouncer.announceAndDeliver(
-            context,
+            appCtx,
             parsed,
             timestamp,
-            350L,
+            150L,
             () -> {
                 safetyHandler.removeCallbacks(finishOnce);
                 finishOnce.run();

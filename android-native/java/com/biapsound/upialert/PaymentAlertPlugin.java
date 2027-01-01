@@ -54,7 +54,7 @@ import java.lang.ref.WeakReference;
     permissions = {
         @Permission(
             alias = "sms",
-            strings = { Manifest.permission.RECEIVE_SMS }
+            strings = { Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS }
         ),
         @Permission(
             alias = "notifications",
@@ -317,6 +317,7 @@ public class PaymentAlertPlugin extends Plugin {
             // Fall back to default version metadata
         }
 
+        String validityBlockReason = PaymentNotificationListenerService.getValidityBlockReason(prefs);
         JSObject ret = new JSObject();
         ret.put("isNativeAndroid", true);
         ret.put("hasPermission", hasPermission);
@@ -326,8 +327,12 @@ public class PaymentAlertPlugin extends Plugin {
         ret.put("appVersionCode", appVersionCode);
         ret.put("appVersionName", appVersionName);
         ret.put("serviceConnected", PaymentNotificationListenerService.isListenerConnected());
-        ret.put("lastReaderEvent", PaymentNotificationListenerService.getLastReaderEvent());
-        ret.put("lastSmsEvent", SmsPaymentBroadcastReceiver.getLastSmsEvent());
+        ret.put("lastReaderEvent", PaymentNotificationListenerService.getLastReaderEvent(ctx));
+        ret.put("lastSmsEvent", SmsPaymentBroadcastReceiver.getLastSmsEvent(ctx));
+        ret.put("lastTtsEvent", PaymentVoiceAnnouncer.getLastTtsEvent(ctx));
+        ret.put("mediaVolumePercent", PaymentNotificationListenerService.getMediaVolumePercent(ctx));
+        ret.put("validityActive", validityBlockReason == null);
+        ret.put("validityBlockReason", validityBlockReason != null ? validityBlockReason : "");
         ret.put("enabled", prefs.getBoolean(PaymentNotificationListenerService.KEY_ENABLED, true));
         ret.put("allowUpiApps", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_UPI_APPS, true));
         ret.put("allowBankSms", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true));
@@ -561,159 +566,71 @@ public class PaymentAlertPlugin extends Plugin {
 
     @PluginMethod
     public void testNativeVoice(PluginCall call) {
-        Context appCtx = getContext().getApplicationContext();
-        SharedPreferences prefs = getContext().getSharedPreferences(
+        Context ctx = getContext();
+        Context appCtx = ctx.getApplicationContext();
+        SharedPreferences prefs = appCtx.getSharedPreferences(
             PaymentNotificationListenerService.PREFS_NAME,
             Context.MODE_PRIVATE
         );
-        PaymentNotificationParser.ParsedPayment sample = new PaymentNotificationParser.ParsedPayment(
-            250.0d,
-            "Google Pay",
-            "Ananya",
+
+        boolean hasSmsPerm = isSmsReceivePermissionGranted(ctx);
+        boolean allowBankSms = prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true);
+        String validityBlockReason = PaymentNotificationListenerService.getValidityBlockReason(prefs);
+
+        // Run a realistic Indian Bank credit SMS (with an anti-fraud OTP footer) through the EXACT
+        // same PaymentNotificationParser + PaymentVoiceAnnouncer sound engine used by SmsPaymentBroadcastReceiver
+        String sampleSender = "AD-HDFCBK-S";
+        String sampleBody = "Rs.250.00 credited to A/c XX4821 on 01-01-27 by UPI from ANANYA via Google Pay Ref No 436512894501. Never share OTP/PIN.";
+        PaymentNotificationParser.ParseOutcome parseOutcome = PaymentNotificationParser.parseWithReason(
+            "sms_broadcast",
+            sampleSender,
             "",
-            "upi_app",
-            "Test notification",
-            "test"
+            sampleBody,
+            false,
+            true
         );
-        String requestedLang = prefs.getString(PaymentNotificationListenerService.KEY_LANGUAGE, "en-IN");
-        float rate = prefs.getFloat(PaymentNotificationListenerService.KEY_VOICE_RATE, 1.0f);
-        float volume = prefs.getFloat(PaymentNotificationListenerService.KEY_VOICE_VOLUME, 1.0f);
 
-        int mediaVolPercent = 100;
-        AudioManager am = (AudioManager) appCtx.getSystemService(Context.AUDIO_SERVICE);
-        if (am != null) {
-            int curr = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            if (max > 0) {
-                mediaVolPercent = Math.round((curr * 100f) / max);
-            }
-        }
-        final int finalMediaVolPercent = mediaVolPercent;
-        Handler mainHandler = new Handler(Looper.getMainLooper());
-
-        if (testTts != null) {
-            try {
-                testTts.stop();
-                testTts.shutdown();
-            } catch (Exception ignored) {
-                // Ignore
-            }
-            testTts = null;
-        }
-
-        mainHandler.post(() -> runNativeVoiceTest(
-            appCtx,
-            prefs,
-            sample,
-            requestedLang,
-            rate,
-            volume,
-            finalMediaVolPercent,
-            mainHandler,
-            call,
-            null
-        ));
-    }
-
-    private void runNativeVoiceTest(
-        Context appCtx,
-        SharedPreferences prefs,
-        PaymentNotificationParser.ParsedPayment sample,
-        String requestedLang,
-        float rate,
-        float volume,
-        int mediaVolPercent,
-        Handler mainHandler,
-        PluginCall call,
-        String enginePkg
-    ) {
-        TextToSpeech.OnInitListener listener = status -> mainHandler.post(() -> {
-            if (status != TextToSpeech.SUCCESS && enginePkg == null) {
-                if (testTts != null) {
-                    try {
-                        testTts.shutdown();
-                    } catch (Exception ignored) {
-                        // Ignore
-                    }
-                    testTts = null;
-                }
-                runNativeVoiceTest(
-                    appCtx,
-                    prefs,
-                    sample,
-                    requestedLang,
-                    rate,
-                    volume,
-                    mediaVolPercent,
-                    mainHandler,
-                    call,
-                    "com.google.android.tts"
-                );
-                return;
-            }
-
-            JSObject ret = new JSObject();
-            ret.put("requestedLanguage", requestedLang);
-            ret.put("mediaVolumePercent", mediaVolPercent);
-
-            if (status == TextToSpeech.SUCCESS && testTts != null) {
-                testTts.setAudioAttributes(
-                    new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                );
-                PaymentNotificationListenerService.SpeechPlan plan =
-                    PaymentNotificationListenerService.prepareLanguageAndPhrase(testTts, sample, prefs);
-
-                testTts.setSpeechRate(Math.max(0.75f, Math.min(1.35f, rate)));
-                Bundle params = new Bundle();
-                params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
-                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, Math.max(0.2f, Math.min(1.0f, volume)));
-
-                PaymentNotificationListenerService.playPaymentChime(mainHandler);
-                testTts.playSilentUtterance(220L, TextToSpeech.QUEUE_FLUSH, "biapsound_test_gap");
-                int speakCode = testTts.speak(plan.phrase, TextToSpeech.QUEUE_ADD, params, "biapsound_test");
-
-                boolean ok = speakCode == TextToSpeech.SUCCESS && plan.hasSupportedLanguage;
-                ret.put("ok", ok);
-                ret.put("resolvedLanguage", plan.resolvedLanguage);
-                ret.put("usedFallbackEnglish", plan.usedFallbackEnglish);
-                ret.put("phrase", plan.phrase);
-                if (speakCode != TextToSpeech.SUCCESS) {
-                    ret.put("status", "speak_error_" + speakCode);
-                } else if (!plan.hasSupportedLanguage) {
-                    ret.put("status", "no_voice_pack_installed");
-                } else {
-                    ret.put("status", "spoken");
-                }
-            } else {
-                ret.put("ok", false);
-                ret.put("resolvedLanguage", "");
-                ret.put("usedFallbackEnglish", false);
-                ret.put("phrase", "");
-                ret.put("status", "tts_init_failed_" + status);
-            }
-            call.resolve(ret);
-        });
-
-        try {
-            if (enginePkg != null) {
-                testTts = new TextToSpeech(appCtx, listener, enginePkg);
-            } else {
-                testTts = new TextToSpeech(appCtx, listener);
-            }
-        } catch (Exception e) {
+        PaymentNotificationParser.ParsedPayment sample = parseOutcome.payment;
+        if (sample == null) {
             JSObject ret = new JSObject();
             ret.put("ok", false);
-            ret.put("requestedLanguage", requestedLang);
+            ret.put("status", "parser_rejected_" + parseOutcome.reason);
+            ret.put("requestedLanguage", prefs.getString(PaymentNotificationListenerService.KEY_LANGUAGE, "en-IN"));
             ret.put("resolvedLanguage", "");
             ret.put("usedFallbackEnglish", false);
-            ret.put("mediaVolumePercent", mediaVolPercent);
+            ret.put("mediaVolumePercent", PaymentNotificationListenerService.getMediaVolumePercent(appCtx));
             ret.put("phrase", "");
-            ret.put("status", "tts_exception");
+            ret.put("smsPermissionGranted", hasSmsPerm);
+            ret.put("allowBankSms", allowBankSms);
+            ret.put("validityBlockReason", validityBlockReason != null ? validityBlockReason : "");
+            ret.put("parserOk", false);
+            ret.put("parserReason", parseOutcome.reason);
+            ret.put("lastSmsEvent", SmsPaymentBroadcastReceiver.getLastSmsEvent(appCtx));
+            ret.put("lastReaderEvent", PaymentNotificationListenerService.getLastReaderEvent(appCtx));
+            ret.put("lastTtsEvent", PaymentVoiceAnnouncer.getLastTtsEvent(appCtx));
             call.resolve(ret);
+            return;
         }
+
+        PaymentVoiceAnnouncer.speakDiagnostic(appCtx, sample, result -> {
+            JSObject ret = new JSObject();
+            ret.put("ok", result.ok);
+            ret.put("status", result.status);
+            ret.put("requestedLanguage", result.requestedLanguage);
+            ret.put("resolvedLanguage", result.resolvedLanguage);
+            ret.put("usedFallbackEnglish", result.usedFallbackEnglish);
+            ret.put("mediaVolumePercent", result.mediaVolumePercent);
+            ret.put("phrase", result.phrase);
+            ret.put("smsPermissionGranted", hasSmsPerm);
+            ret.put("allowBankSms", allowBankSms);
+            ret.put("validityBlockReason", validityBlockReason != null ? validityBlockReason : "");
+            ret.put("parserOk", true);
+            ret.put("parserReason", parseOutcome.reason);
+            ret.put("lastSmsEvent", SmsPaymentBroadcastReceiver.getLastSmsEvent(appCtx));
+            ret.put("lastReaderEvent", PaymentNotificationListenerService.getLastReaderEvent(appCtx));
+            ret.put("lastTtsEvent", PaymentVoiceAnnouncer.getLastTtsEvent(appCtx));
+            call.resolve(ret);
+        });
     }
 
     @PluginMethod
@@ -808,7 +725,46 @@ public class PaymentAlertPlugin extends Plugin {
         PluginCall call,
         String enginePkg
     ) {
+        final boolean[] initHandled = new boolean[] { false };
+        final Runnable initWatchdog = () -> {
+            if (initHandled[0]) return;
+            initHandled[0] = true;
+            if (testTts != null) {
+                try {
+                    testTts.shutdown();
+                } catch (Exception ignored) {
+                    // Ignore
+                }
+                testTts = null;
+            }
+            if (enginePkg == null) {
+                runInAppNativeSpeech(
+                    appCtx,
+                    payment,
+                    language,
+                    announcePayer,
+                    announceMethod,
+                    rate,
+                    volume,
+                    playChime,
+                    mainHandler,
+                    call,
+                    "com.google.android.tts"
+                );
+                return;
+            }
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("status", "tts_init_timeout");
+            call.resolve(ret);
+        };
+        mainHandler.postDelayed(initWatchdog, 3_500L);
+
         TextToSpeech.OnInitListener listener = status -> mainHandler.post(() -> {
+            if (initHandled[0]) return;
+            initHandled[0] = true;
+            mainHandler.removeCallbacks(initWatchdog);
+
             if (status != TextToSpeech.SUCCESS && enginePkg == null) {
                 if (testTts != null) {
                     try {
@@ -858,6 +814,29 @@ public class PaymentAlertPlugin extends Plugin {
                     announceMethod
                 );
 
+            if (!plan.hasSupportedLanguage && enginePkg == null) {
+                try {
+                    testTts.shutdown();
+                } catch (Exception ignored) {
+                    // Ignore
+                }
+                testTts = null;
+                runInAppNativeSpeech(
+                    appCtx,
+                    payment,
+                    language,
+                    announcePayer,
+                    announceMethod,
+                    rate,
+                    volume,
+                    playChime,
+                    mainHandler,
+                    call,
+                    "com.google.android.tts"
+                );
+                return;
+            }
+
             testTts.setSpeechRate(Math.max(0.75f, Math.min(1.35f, rate)));
             Bundle params = new Bundle();
             params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
@@ -869,7 +848,7 @@ public class PaymentAlertPlugin extends Plugin {
                 if (!resolved[0]) {
                     resolved[0] = true;
                     JSObject ret = new JSObject();
-                    ret.put("ok", true);
+                    ret.put("ok", plan.hasSupportedLanguage);
                     ret.put("phrase", plan.phrase);
                     ret.put("resolvedLanguage", plan.resolvedLanguage);
                     ret.put("usedFallbackEnglish", plan.usedFallbackEnglish);
@@ -900,12 +879,16 @@ public class PaymentAlertPlugin extends Plugin {
 
             if (playChime) {
                 PaymentNotificationListenerService.playPaymentChime(mainHandler);
-                testTts.playSilentUtterance(220L, TextToSpeech.QUEUE_FLUSH, "biapsound_inapp_gap");
-                int speakCode = testTts.speak(plan.phrase, TextToSpeech.QUEUE_ADD, params, utteranceId);
-                if (speakCode != TextToSpeech.SUCCESS) {
-                    mainHandler.post(finishCall);
-                    return;
-                }
+                mainHandler.postDelayed(() -> {
+                    if (testTts == null) {
+                        finishCall.run();
+                        return;
+                    }
+                    int speakCode = testTts.speak(plan.phrase, TextToSpeech.QUEUE_FLUSH, params, utteranceId);
+                    if (speakCode != TextToSpeech.SUCCESS) {
+                        finishCall.run();
+                    }
+                }, 220L);
             } else {
                 int speakCode = testTts.speak(plan.phrase, TextToSpeech.QUEUE_FLUSH, params, utteranceId);
                 if (speakCode != TextToSpeech.SUCCESS) {
@@ -925,10 +908,14 @@ public class PaymentAlertPlugin extends Plugin {
                 testTts = new TextToSpeech(appCtx, listener);
             }
         } catch (Exception e) {
-            JSObject ret = new JSObject();
-            ret.put("ok", false);
-            ret.put("status", "tts_exception");
-            call.resolve(ret);
+            if (!initHandled[0]) {
+                initHandled[0] = true;
+                mainHandler.removeCallbacks(initWatchdog);
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                ret.put("status", "tts_exception");
+                call.resolve(ret);
+            }
         }
     }
 

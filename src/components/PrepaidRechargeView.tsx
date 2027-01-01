@@ -162,15 +162,37 @@ export function PrepaidRechargeView({
     }
   };
 
+  const cleanSubmittedUtr = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    // Strip common copy-pasted prefixes such as "UTR:", "UPI Ref No:", "RRN -"
+    const withoutLabel = trimmed.replace(
+      /^(?:upi\s*)?(?:utr|ref(?:\s*no\.?|\s*id)?|rrn|txn(?:\s*id)?|transaction\s*id)\s*[:#\-]?\s*/i,
+      ''
+    );
+    return withoutLabel.replace(/[^a-zA-Z0-9_-]/g, '');
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setSubmittedSuccess(false);
 
-    const cleanedUtr = utrReference.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    const cleanedUtr = cleanSubmittedUtr(utrReference);
     if (canPayViaUpi && cleanedUtr.length < 6) {
       setError('Enter the UPI UTR / Reference number from your payment receipt (minimum 6 characters).');
       return;
+    }
+
+    if (canPayViaUpi && cleanedUtr) {
+      const normalizedNew = cleanedUtr.toUpperCase();
+      const duplicatePending = myRequests.find(
+        (r) => r.status === 'pending' && r.utrReference.trim().toUpperCase() === normalizedNew
+      );
+      if (duplicatePending) {
+        setError(`UTR ${cleanedUtr} is already submitted and awaiting approval.`);
+        return;
+      }
     }
 
     setSubmitting(true);

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   Volume2,
@@ -27,6 +27,7 @@ import {
   addNativePaymentListener,
   drainPendingNativePayments,
   isNativeAndroidApp,
+  openNativeExternalUrl,
   pickSimPhoneNumber,
   syncNativeAlertConfig,
   type NativeAlertStatus,
@@ -178,6 +179,25 @@ export function SellerRegistrationView({
     };
   }, [step, verifyUpiUri]);
 
+  const submittingRef = useRef(false);
+  const [launchingVerifyUpi, setLaunchingVerifyUpi] = useState(false);
+
+  const handleOpenVerifyUpiApp = async () => {
+    if (!verifyUpiUri) return;
+    setLaunchingVerifyUpi(true);
+    setError(null);
+    try {
+      const opened = await openNativeExternalUrl(verifyUpiUri);
+      if (!opened) {
+        setError('No UPI app could be opened automatically. Please scan the ₹1 QR code from another phone or UPI app.');
+      }
+    } catch {
+      setError('No UPI app could be opened automatically. Please scan the ₹1 QR code from another phone or UPI app.');
+    } finally {
+      setLaunchingVerifyUpi(false);
+    }
+  };
+
   const finalizeRegistration = useCallback(
     async (
       provider: string,
@@ -185,7 +205,8 @@ export function SellerRegistrationView({
       sourceLabel: string,
       alreadySpoken: boolean
     ) => {
-      if (submitting) return;
+      if (submittingRef.current) return;
+      submittingRef.current = true;
       setError(null);
       setVerifiedInfo({ provider, referenceId, sourceLabel });
       setSubmitting(true);
@@ -220,6 +241,7 @@ export function SellerRegistrationView({
           language,
         });
       } catch (err) {
+        submittingRef.current = false;
         setVerifiedInfo(null);
         setError(err instanceof Error ? err.message : 'Unable to save verified registration.');
       } finally {
@@ -227,7 +249,6 @@ export function SellerRegistrationView({
       }
     },
     [
-      submitting,
       verifyCode,
       language,
       onCompleteRegistration,
@@ -239,7 +260,12 @@ export function SellerRegistrationView({
 
   // Listen for live ₹1 credit notification in Android APK during Step 2
   useEffect(() => {
-    if (step !== 'verify' || verifiedInfo) return;
+    if (setupMode !== 'owner' || step !== 'verify' || verifiedInfo) {
+      if (!verifiedInfo) {
+        void syncNativeAlertConfig({ enabled: false });
+      }
+      return;
+    }
 
     void syncNativeAlertConfig({
       enabled: true,
@@ -284,7 +310,7 @@ export function SellerRegistrationView({
       removeListener();
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [step, verifiedInfo, language, verifyCode, finalizeRegistration]);
+  }, [setupMode, step, verifiedInfo, language, verifyCode, finalizeRegistration]);
 
   const smsVerification = useMemo(() => {
     if (!smsText.trim()) return null;
@@ -857,13 +883,25 @@ export function SellerRegistrationView({
                   <span>Ref: {verifyCode}</span>
                 </div>
 
-                <a
-                  href={verifyUpiUri}
-                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-slate-950 bg-emerald-400 rounded-xl hover:bg-emerald-300 transition-colors whitespace-nowrap min-h-[46px]"
-                >
-                  <ExternalLink className="w-4 h-4 shrink-0" />
-                  <span>Open UPI App to Pay ₹1</span>
-                </a>
+                {isNativeAndroidApp() ? (
+                  <button
+                    type="button"
+                    disabled={launchingVerifyUpi}
+                    onClick={() => void handleOpenVerifyUpiApp()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-slate-950 bg-emerald-400 rounded-xl hover:bg-emerald-300 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer min-h-[46px]"
+                  >
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                    <span>{launchingVerifyUpi ? 'Opening UPI App...' : 'Open UPI App to Pay ₹1'}</span>
+                  </button>
+                ) : (
+                  <a
+                    href={verifyUpiUri}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-slate-950 bg-emerald-400 rounded-xl hover:bg-emerald-300 transition-colors whitespace-nowrap min-h-[46px]"
+                  >
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                    <span>Open UPI App to Pay ₹1</span>
+                  </a>
+                )}
 
                 <p className="text-[11px] text-slate-400 leading-relaxed">
                   Scan from another phone or a second UPI app. Confirm your bank-registered name appears before paying ₹1 into your own account.

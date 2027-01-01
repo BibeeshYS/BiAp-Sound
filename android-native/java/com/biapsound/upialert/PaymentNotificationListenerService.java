@@ -53,6 +53,9 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     public static final String KEY_PREPAID_ENFORCED = "prepaidEnforced";
     public static final String KEY_VALID_UNTIL_MS = "validUntilMs";
     public static final String KEY_LAST_EXPIRY_NOTIF_DAY = "lastExpiryNotifDay";
+    public static final String KEY_LAST_SMS_EVENT = "lastSmsEvent";
+    public static final String KEY_LAST_READER_EVENT = "lastReaderEvent";
+    public static final String KEY_LAST_TTS_EVENT = "lastTtsEvent";
 
     public static final String VALIDITY_CHANNEL_ID = "biapsound_validity_alerts";
     private static final int VALIDITY_NOTIFICATION_ID = 4109;
@@ -69,6 +72,53 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
 
     public static String getLastReaderEvent() {
         return lastReaderEvent;
+    }
+
+    public static String getLastReaderEvent(Context context) {
+        if (!"waiting".equals(lastReaderEvent)) {
+            return lastReaderEvent;
+        }
+        if (context == null) return lastReaderEvent;
+        try {
+            SharedPreferences prefs = context.getApplicationContext()
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            return prefs.getString(KEY_LAST_READER_EVENT, lastReaderEvent);
+        } catch (Exception ignored) {
+            return lastReaderEvent;
+        }
+    }
+
+    public static void recordLastReaderEvent(Context context, String event) {
+        String safe = (event == null || event.trim().isEmpty()) ? "waiting" : event.trim();
+        lastReaderEvent = safe;
+        if (context != null) {
+            try {
+                context.getApplicationContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_LAST_READER_EVENT, safe)
+                    .apply();
+            } catch (Exception ignored) {
+                // Best-effort persistence
+            }
+        }
+    }
+
+    public static int getMediaVolumePercent(Context context) {
+        if (context == null) return 100;
+        try {
+            AudioManager am = (AudioManager) context.getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                int curr = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                if (max > 0) {
+                    return Math.round((curr * 100f) / max);
+                }
+            }
+        } catch (Exception ignored) {
+            // Best-effort volume check
+        }
+        return 100;
     }
 
     public static void requestRebindIfNeeded(Context context) {
@@ -107,13 +157,13 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     public void onListenerConnected() {
         super.onListenerConnected();
         listenerConnected = true;
-        lastReaderEvent = "connected";
+        recordLastReaderEvent(getApplicationContext(), "connected");
     }
 
     @Override
     public void onListenerDisconnected() {
         listenerConnected = false;
-        lastReaderEvent = "disconnected";
+        recordLastReaderEvent(getApplicationContext(), "disconnected");
         super.onListenerDisconnected();
     }
 
@@ -127,19 +177,36 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         try {
             ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_MUSIC, 95);
             tg.startTone(ToneGenerator.TONE_PROP_ACK, 180);
-            handler.postDelayed(tg::release, 350L);
+            handler.postDelayed(() -> {
+                try {
+                    tg.release();
+                } catch (Exception ignored) {
+                    // Ignore release failure
+                }
+            }, 210L);
         } catch (Exception ignored) {
             // Ignore if audio hardware unavailable
         }
     }
 
-    public static boolean isValidityActiveLocally(SharedPreferences prefs) {
-        if (prefs == null) return false;
-        if (!prefs.getBoolean(KEY_ENABLED, true)) return false;
+    /**
+     * Returns null when alerts are allowed to speak, or a short machine-readable reason
+     * explaining why alerts are currently paused ("paused_speaker_muted" or "paused_validity_expired").
+     */
+    public static String getValidityBlockReason(SharedPreferences prefs) {
+        if (prefs == null) return "prefs_unavailable";
+        if (!prefs.getBoolean(KEY_ENABLED, true)) return "paused_speaker_muted";
         boolean prepaidEnforced = prefs.getBoolean(KEY_PREPAID_ENFORCED, false);
-        if (!prepaidEnforced) return true;
+        if (!prepaidEnforced) return null;
         long validUntilMs = prefs.getLong(KEY_VALID_UNTIL_MS, 0L);
-        return validUntilMs > System.currentTimeMillis();
+        if (validUntilMs <= System.currentTimeMillis()) {
+            return "paused_validity_expired";
+        }
+        return null;
+    }
+
+    public static boolean isValidityActiveLocally(SharedPreferences prefs) {
+        return getValidityBlockReason(prefs) == null;
     }
 
     public static boolean postValidityReminderNotification(Context context, String title, String message) {
@@ -227,9 +294,14 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         String packageName = sbn.getPackageName();
         if (packageName == null || packageName.equals(getPackageName())) return;
 
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        if (!isValidityActiveLocally(prefs)) return;
-        maybePostBackgroundExpiryReminder(getApplicationContext(), prefs);
+        Context appCtx = getApplicationContext();
+        SharedPreferences prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String blockReason = getValidityBlockReason(prefs);
+        if (blockReason != null) {
+            recordLastReaderEvent(appCtx, blockReason);
+            return;
+        }
+        maybePostBackgroundExpiryReminder(appCtx, prefs);
 
         boolean allowUpiApps = prefs.getBoolean(KEY_ALLOW_UPI_APPS, true);
         boolean allowBankSms = prefs.getBoolean(KEY_ALLOW_BANK_SMS, true);
@@ -308,14 +380,14 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         PaymentNotificationParser.ParsedPayment parsed = outcome.payment;
         if (parsed == null) {
             if (!outcome.reason.startsWith("ignored_pkg:") && !"excluded_chat".equals(outcome.reason)) {
-                lastReaderEvent = outcome.reason;
+                recordLastReaderEvent(appCtx, outcome.reason);
             }
             return;
         }
 
         float minAmount = prefs.getFloat(KEY_MIN_AMOUNT, 1.0f);
         if (parsed.amount < minAmount) {
-            lastReaderEvent = "below_min_amount";
+            recordLastReaderEvent(appCtx, "below_min_amount:" + formatAmount(parsed.amount));
             return;
         }
 
@@ -324,14 +396,14 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             return;
         }
         if (dedupAction == PaymentVoiceAnnouncer.DedupAction.SILENT_UTR_ONLY) {
-            lastReaderEvent = "utr_captured_" + formatAmount(parsed.amount);
-            PaymentVoiceAnnouncer.deliverSilently(getApplicationContext(), parsed, sbn.getPostTime());
+            recordLastReaderEvent(appCtx, "utr_captured_" + formatAmount(parsed.amount));
+            PaymentVoiceAnnouncer.deliverSilently(appCtx, parsed, sbn.getPostTime());
             return;
         }
 
-        lastReaderEvent = "matched_" + formatAmount(parsed.amount);
+        recordLastReaderEvent(appCtx, "matched_" + formatAmount(parsed.amount));
         PaymentVoiceAnnouncer.announceAndDeliver(
-            getApplicationContext(),
+            appCtx,
             parsed,
             sbn.getPostTime(),
             NOTIFICATION_SPEECH_DELAY_MS,

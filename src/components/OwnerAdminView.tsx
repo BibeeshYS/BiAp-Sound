@@ -71,7 +71,7 @@ export function OwnerAdminView({
   const [prepaidEnabled, setPrepaidEnabled] = useState(config.prepaidEnabled);
   const [upiPaymentEnabled, setUpiPaymentEnabled] = useState(config.upiPaymentEnabled);
   const [autoApproveUtrEnabled, setAutoApproveUtrEnabled] = useState(config.autoApproveUtrEnabled);
-  const [billingUpiId, setBillingUpiId] = useState(config.billingUpiId);
+  const [billingUpiId, setBillingUpiId] = useState((config.billingUpiId || '').toLowerCase());
   const [billingPayeeName, setBillingPayeeName] = useState(config.billingPayeeName);
   const [billingNote, setBillingNote] = useState(config.billingNote);
   const [plan30Days, setPlan30Days] = useState(String(config.plan30Days));
@@ -93,7 +93,7 @@ export function OwnerAdminView({
     setPrepaidEnabled(config.prepaidEnabled);
     setUpiPaymentEnabled(config.upiPaymentEnabled);
     setAutoApproveUtrEnabled(config.autoApproveUtrEnabled);
-    setBillingUpiId(config.billingUpiId);
+    setBillingUpiId((config.billingUpiId || '').toLowerCase());
     setBillingPayeeName(config.billingPayeeName);
     setBillingNote(config.billingNote);
     setPlan30Days(String(config.plan30Days));
@@ -274,20 +274,46 @@ export function OwnerAdminView({
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSavingConfig(true);
     setActionError(null);
+
+    if (!billingPayeeName.trim()) {
+      setActionError('Enter a Payee Display Name for the recharge QR.');
+      return;
+    }
+
+    const p30d = Math.round(Number(plan30Days));
+    const p30p = Math.round(Number(plan30Price));
+    const p90d = Math.round(Number(plan90Days));
+    const p90p = Math.round(Number(plan90Price));
+    if (!Number.isFinite(p30d) || p30d < 1 || p30d > 365 || !Number.isFinite(p90d) || p90d < 1 || p90d > 730) {
+      setActionError('Plan validity days must be between 1 and 365 (Plan 1) / 730 (Plan 2).');
+      return;
+    }
+    if (
+      !Number.isFinite(p30p) ||
+      p30p < 1 ||
+      p30p > VALIDATION.PLAN_PRICE_MAX ||
+      !Number.isFinite(p90p) ||
+      p90p < 1 ||
+      p90p > VALIDATION.PLAN_PRICE_MAX
+    ) {
+      setActionError(`Plan prices must be between ₹1 and ₹${VALIDATION.PLAN_PRICE_MAX}.`);
+      return;
+    }
+
+    setSavingConfig(true);
     try {
       await saveSubscriptionConfig({
         prepaidEnabled,
         upiPaymentEnabled,
         autoApproveUtrEnabled,
-        billingUpiId,
-        billingPayeeName,
+        billingUpiId: billingUpiId.trim().toLowerCase(),
+        billingPayeeName: billingPayeeName.trim(),
         billingNote,
-        plan30Days: Number(plan30Days) || 30,
-        plan30Price: Number(plan30Price) || 99,
-        plan90Days: Number(plan90Days) || 90,
-        plan90Price: Number(plan90Price) || 249,
+        plan30Days: p30d,
+        plan30Price: p30p,
+        plan90Days: p90d,
+        plan90Price: p90p,
       });
       flashNotice('Prepaid service plans and UPI billing configuration saved.');
     } catch (err) {
@@ -577,11 +603,12 @@ export function OwnerAdminView({
                         />
                         <button
                           type="button"
-                          disabled={isBusy || !customDays || Number(customDays) < 1}
+                          disabled={isBusy || !customDays || Math.round(Number(customDays)) < 1}
                           onClick={() => {
-                            const d = Number(customDays);
-                            if (d >= 1) {
-                              void handleGrantDays(seller, d, `${d} Days Owner Grant`);
+                            const rawDays = Math.round(Number(customDays));
+                            if (Number.isFinite(rawDays) && rawDays >= 1) {
+                              const safeDays = Math.min(730, rawDays);
+                              void handleGrantDays(seller, safeDays, `${safeDays} Days Owner Grant`);
                               setCustomDaysBySeller((prev) => ({ ...prev, [seller.ownerId]: '' }));
                             }
                           }}

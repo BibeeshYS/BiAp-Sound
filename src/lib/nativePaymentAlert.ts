@@ -11,6 +11,10 @@ export interface NativeAlertStatus {
   serviceConnected?: boolean;
   lastReaderEvent?: string;
   lastSmsEvent?: string;
+  lastTtsEvent?: string;
+  mediaVolumePercent?: number;
+  validityActive?: boolean;
+  validityBlockReason?: string;
   enabled: boolean;
   allowUpiApps: boolean;
   allowBankSms: boolean;
@@ -57,6 +61,14 @@ export interface NativeVoiceTestResult {
   usedFallbackEnglish: boolean;
   mediaVolumePercent: number;
   phrase: string;
+  smsPermissionGranted?: boolean;
+  allowBankSms?: boolean;
+  validityBlockReason?: string;
+  parserOk?: boolean;
+  parserReason?: string;
+  lastSmsEvent?: string;
+  lastReaderEvent?: string;
+  lastTtsEvent?: string;
 }
 
 export interface NativeSpeakOptions {
@@ -254,6 +266,15 @@ export async function testNativeBackgroundVoice(): Promise<NativeVoiceTestResult
       mediaVolumePercent:
         typeof res?.mediaVolumePercent === 'number' ? res.mediaVolumePercent : 100,
       phrase: res?.phrase || '',
+      smsPermissionGranted:
+        typeof res?.smsPermissionGranted === 'boolean' ? res.smsPermissionGranted : undefined,
+      allowBankSms: typeof res?.allowBankSms === 'boolean' ? res.allowBankSms : undefined,
+      validityBlockReason: res?.validityBlockReason || '',
+      parserOk: typeof res?.parserOk === 'boolean' ? res.parserOk : undefined,
+      parserReason: res?.parserReason || '',
+      lastSmsEvent: res?.lastSmsEvent || '',
+      lastReaderEvent: res?.lastReaderEvent || '',
+      lastTtsEvent: res?.lastTtsEvent || '',
     };
   } catch {
     return {

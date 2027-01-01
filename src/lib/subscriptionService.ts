@@ -5,6 +5,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -117,7 +118,7 @@ export function subscribeToSubscriptionConfig(
 export async function saveSubscriptionConfig(
   input: Omit<SubscriptionConfig, 'updatedAt'>
 ): Promise<void> {
-  const billingUpiId = input.billingUpiId.trim().slice(0, VALIDATION.UPI_ID_MAX);
+  const billingUpiId = input.billingUpiId.trim().toLowerCase().slice(0, VALIDATION.UPI_ID_MAX);
   if (billingUpiId && !VALIDATION.UPI_ID_REGEX.test(billingUpiId)) {
     throw new Error('Enter a valid Owner UPI ID such as biap@okaxis or 9876543210@ybl.');
   }
@@ -399,49 +400,85 @@ export async function approveRechargeRequest(
 ): Promise<number> {
   const merchantRef = doc(db, 'merchants', request.sellerId);
   const reqRef = doc(db, 'rechargeRequests', request.id);
+  const stateRef = doc(db, 'merchants', request.sellerId, 'counterState', 'live');
   const path = `rechargeRequests/${request.id}`;
 
   try {
-    const merchantSnap = await getDoc(merchantRef);
-    if (!merchantSnap.exists()) {
-      throw new Error('Seller account not found.');
-    }
-    const existingMerchant = normalizeProfile(
-      merchantSnap.data() as Partial<MerchantProfile>,
-      request.sellerId
-    );
-    const baseMs = Math.max(Date.now(), existingMerchant.subscriptionValidUntilMs || 0);
-    const nextValidUntilMs = baseMs + request.planDays * DAY_MS;
-    const planLabel = `${request.planDays} Days Prepaid (₹${request.amount})`.slice(
-      0,
-      VALIDATION.PLAN_LABEL_MAX
-    );
+    const nextValidUntilMs = await runTransaction(db, async (tx) => {
+      const [reqSnap, merchantSnap, stateSnap] = await Promise.all([
+        tx.get(reqRef),
+        tx.get(merchantRef),
+        tx.get(stateRef),
+      ]);
 
-    const batch = writeBatch(db);
-    batch.update(reqRef, {
-      status: 'approved',
-      adminNote: adminNote.trim().slice(0, VALIDATION.NOTE_MAX),
-      reviewedBy: reviewerEmail.trim().slice(0, VALIDATION.SELLER_EMAIL_MAX),
-      updatedAt: serverTimestamp(),
-    });
-    batch.update(merchantRef, {
-      subscriptionStatus: 'active',
-      subscriptionValidUntilMs: nextValidUntilMs,
-      subscriptionPlanLabel: planLabel,
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(
-      doc(db, 'merchants', request.sellerId, 'counterState', 'live'),
-      buildCounterStateWritePayload(request.sellerId, {
-        ...existingMerchant,
+      if (!reqSnap.exists()) {
+        throw new Error('Recharge request no longer exists.');
+      }
+      const reqData = reqSnap.data() as Partial<RechargeRequest>;
+      if (reqData.status !== 'pending') {
+        throw new Error(
+          reqData.status === 'approved'
+            ? 'This recharge request was already approved.'
+            : 'This recharge request is no longer pending.'
+        );
+      }
+
+      if (!merchantSnap.exists()) {
+        throw new Error('Seller account not found.');
+      }
+      const existingMerchant = normalizeProfile(
+        merchantSnap.data() as Partial<MerchantProfile>,
+        request.sellerId
+      );
+      const baseMs = Math.max(Date.now(), existingMerchant.subscriptionValidUntilMs || 0);
+      const computedValidUntilMs = baseMs + request.planDays * DAY_MS;
+      const planLabel = `${request.planDays} Days Prepaid (₹${request.amount})`.slice(
+        0,
+        VALIDATION.PLAN_LABEL_MAX
+      );
+
+      tx.update(reqRef, {
+        status: 'approved',
+        adminNote: adminNote.trim().slice(0, VALIDATION.NOTE_MAX),
+        reviewedBy: reviewerEmail.trim().slice(0, VALIDATION.SELLER_EMAIL_MAX),
+        updatedAt: serverTimestamp(),
+      });
+      tx.update(merchantRef, {
         subscriptionStatus: 'active',
-        subscriptionValidUntilMs: nextValidUntilMs,
+        subscriptionValidUntilMs: computedValidUntilMs,
         subscriptionPlanLabel: planLabel,
-      })
-    );
-    await batch.commit();
+        updatedAt: serverTimestamp(),
+      });
+      if (stateSnap.exists()) {
+        tx.update(stateRef, {
+          subscriptionStatus: 'active',
+          subscriptionValidUntilMs: computedValidUntilMs,
+          subscriptionPlanLabel: planLabel,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(
+          stateRef,
+          buildCounterStateWritePayload(request.sellerId, {
+            ...existingMerchant,
+            subscriptionStatus: 'active',
+            subscriptionValidUntilMs: computedValidUntilMs,
+            subscriptionPlanLabel: planLabel,
+          })
+        );
+      }
+      return computedValidUntilMs;
+    });
     return nextValidUntilMs;
   } catch (error) {
+    if (error instanceof Error && (
+      error.message.includes('already approved') ||
+      error.message.includes('no longer pending') ||
+      error.message.includes('no longer exists') ||
+      error.message.includes('Seller account not found')
+    )) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -486,6 +523,9 @@ export async function ownerGrantSellerValidity(
       VALIDATION.PLAN_LABEL_MAX
     );
 
+    const stateRef = doc(db, 'merchants', sellerId, 'counterState', 'live');
+    const stateSnap = await getDoc(stateRef);
+
     const batch = writeBatch(db);
     batch.update(merchantRef, {
       subscriptionStatus: 'active',
@@ -493,15 +533,24 @@ export async function ownerGrantSellerValidity(
       subscriptionPlanLabel: resolvedLabel,
       updatedAt: serverTimestamp(),
     });
-    batch.set(
-      doc(db, 'merchants', sellerId, 'counterState', 'live'),
-      buildCounterStateWritePayload(sellerId, {
-        ...existingMerchant,
+    if (stateSnap.exists()) {
+      batch.update(stateRef, {
         subscriptionStatus: 'active',
         subscriptionValidUntilMs: nextValidUntilMs,
         subscriptionPlanLabel: resolvedLabel,
-      })
-    );
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(
+        stateRef,
+        buildCounterStateWritePayload(sellerId, {
+          ...existingMerchant,
+          subscriptionStatus: 'active',
+          subscriptionValidUntilMs: nextValidUntilMs,
+          subscriptionPlanLabel: resolvedLabel,
+        })
+      );
+    }
     await batch.commit();
     return nextValidUntilMs;
   } catch (error) {
@@ -522,6 +571,8 @@ export async function ownerRevokeSellerValidity(
     const existingMerchant = snap.exists()
       ? normalizeProfile(snap.data() as Partial<MerchantProfile>, sellerId)
       : null;
+    const stateRef = doc(db, 'merchants', sellerId, 'counterState', 'live');
+    const stateSnap = await getDoc(stateRef);
 
     const batch = writeBatch(db);
     batch.update(merchantRef, {
@@ -530,9 +581,16 @@ export async function ownerRevokeSellerValidity(
       subscriptionPlanLabel: nextLabel,
       updatedAt: serverTimestamp(),
     });
-    if (existingMerchant) {
+    if (stateSnap.exists()) {
+      batch.update(stateRef, {
+        subscriptionStatus: mode,
+        subscriptionValidUntilMs: 0,
+        subscriptionPlanLabel: nextLabel,
+        updatedAt: serverTimestamp(),
+      });
+    } else if (existingMerchant) {
       batch.set(
-        doc(db, 'merchants', sellerId, 'counterState', 'live'),
+        stateRef,
         buildCounterStateWritePayload(sellerId, {
           ...existingMerchant,
           subscriptionStatus: mode,

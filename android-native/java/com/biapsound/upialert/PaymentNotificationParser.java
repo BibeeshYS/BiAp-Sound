@@ -162,9 +162,14 @@ public final class PaymentNotificationParser {
         "com.google.android.gm"
     ));
 
-    // Official Indian TRAI DLT transactional header format: e.g. VM-HDFCBK, AD-SBIUPI, AX-SIB-S, JD-ICICIB-S
+    // Official Indian TRAI DLT transactional header format:
+    // e.g. VM-HDFCBK, AD-SBIUPI-S, AX-SIB-S, JD-ICICIB-T, 50-HDFCBK-S, AX-FED-BNK-S
     private static final Pattern DLT_SENDER_PATTERN =
-        Pattern.compile("^[A-Z]{2}-[A-Z0-9]{3,11}(?:-[STPG])?$");
+        Pattern.compile("^[A-Z0-9]{2}-[A-Z0-9-]{2,14}(?:-[STPG])?$");
+
+    // Carrier-assigned pure alphanumeric DLT sender ID (direct GSM broadcast only; never a human phone number)
+    private static final Pattern GSM_ALPHANUMERIC_HEADER_PATTERN =
+        Pattern.compile("^(?=(?:.*[A-Z]){2})[A-Z0-9-]{3,16}$");
 
     // Official 5-6 digit bank shortcodes in India (e.g. 567676, 56161, 57575)
     private static final Pattern SHORTCODE_PATTERN =
@@ -177,23 +182,33 @@ public final class PaymentNotificationParser {
     private static final String[] BANK_SENDER_TOKENS = new String[] {
         "HDFCBK", "HDFC", "SBIUPI", "SBIPSG", "SBIINB", "CBSSBI", "SBI",
         "ICICIB", "ICICI", "AXISBK", "AXIS", "KOTAKB", "KOTAK",
-        "YESBNK", "INDUSB", "INDUS", "PNBSMS", "PNB", "BOBSMS", "BOB",
+        "YESBNK", "YESB", "INDUSB", "INDUS", "PNBSMS", "PNB", "BOBSMS", "BOB",
         "CANBNK", "CANARA", "UNIONB", "IDFCFB", "IDFC", "FEDBNK", "FEDERAL",
-        "PAYTMB", "PAYTM", "AIRBNK", "AIRTEL", "JIOPAY", "RBLBNK",
-        "IOBCHN", "CENTBK", "MAHABK", "BOIIND", "UCOBNK", "SYNBNK",
-        "INDBNK", "KARB", "CUBANK", "SIBSMS", "SOUTH INDIAN", "BANDHN",
+        "PAYTMB", "PAYTM", "PYTM", "AIRBNK", "AIRTEL", "JIOPAY", "RBLBNK", "RBL",
+        "IOBCHN", "IOB", "CENTBK", "CBI", "MAHABK", "BOIIND", "BOI", "UCOBNK", "UCO",
+        "SYNBNK", "INDBNK", "KARB", "KBL", "KVBL", "KVB", "KARUR", "KARNATAKA",
+        "CUBANK", "CUB", "SIBSMS", "SIB", "SOUTH INDIAN", "BANDHN", "BANDHAN",
         "AUBANK", "IDBIBK", "IDBI", "ESAF", "KGB", "GRAMIN", "EQUITAS",
-        "UJJIVAN", "CSB", "TMB", "DBS", "HSBC", "SCBANK", "FINO", "IPPB",
-        "GPAY", "PHONPE", "PHONEPE", "BHARPE", "UPI", "BANK", "BNK"
+        "UJJIVAN", "UJJIVN", "CSB", "TMB", "DCB", "DBS", "HSBC", "SCBANK",
+        "FINO", "IPPB", "JANA", "JSFB", "SURYOD", "UTKARS", "NSDL", "SARASW",
+        "COSMOS", "NKGSB", "SVC", "TJSB", "JANATA", "SLICE", "JUPITR",
+        "GPAY", "PHONPE", "PHONEPE", "BHARPE", "BHIM", "NPCI", "UPI", "BANK", "BNK"
     };
 
     private static final Pattern BANK_BODY_CONTEXT_PATTERN = Pattern.compile(
-        "\\b(a/c|acct|account|upi|utr|ref(?:\\.?\\s*no\\.?)?|vpa|imps|neft|rtgs|bank)\\b",
+        "\\b(a/c|acct|account|upi|utr|ref(?:\\.?\\s*(?:no|id)\\.?)?|refno|vpa|imps|neft|rtgs|bank)\\b",
         Pattern.CASE_INSENSITIVE
     );
 
-    private static final Pattern OTP_PATTERN = Pattern.compile(
-        "\\b(otp|one[\\s-]?time\\s+password|verification\\s+code|do\\s+not\\s+share|pin\\s+is|cvv|passcode)\\b",
+    // Explicit OTP / login code messages (always blocked)
+    private static final Pattern STRICT_OTP_PATTERN = Pattern.compile(
+        "\\b(one[\\s-]?time\\s+password|verification\\s+code|login\\s+code|passcode|your\\s+otp\\s+(?:is|for)|otp\\s+(?:is|for|to)\\b|\\bis\\s+your\\s+otp\\b|use\\s+otp\\b|enter\\s+otp\\b|otp\\s*[:\\-]\\s*\\d{4,8}|pin\\s+is\\s+\\d|cvv\\s+is)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    // Soft OTP/security keywords (may appear in anti-fraud footers like "Never share OTP/PIN" on real credit SMS)
+    private static final Pattern SOFT_OTP_PATTERN = Pattern.compile(
+        "\\b(otp|do\\s+not\\s+share|never\\s+share|pin\\s+is|cvv)\\b",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -210,27 +225,36 @@ public final class PaymentNotificationParser {
     );
 
     private static final Pattern CREDIT_PATTERN = Pattern.compile(
-        "\\b(credited|received|deposited|paid\\s+you|paid\\s+to\\s+you|sent\\s+you|sent\\s+to\\s+you|has\\s+paid|has\\s+sent\\s+(?:you\\s+)?(?:rs\\.?|inr|₹)|money\\s+received|payment\\s+received|received\\s+from|credited\\s+by|credited\\s+with|credited\\s+to|credit\\s+(?:by|of|for|to|rs\\.?|inr|₹)|has\\s+a\\s+credit|cr\\.?\\s+(?:by|to|of|rs\\.?|inr|₹|\\d)|amt\\s+credited|upi\\s+credit|credit\\s+alert|transferred\\s+to\\s+your|money\\s+transfer\\s*[:\\-]\\s*(?:rs\\.?|inr|₹))\\b",
+        "\\b(credited|received|deposited|paid\\s+you|paid\\s+to\\s+you|sent\\s+you|sent\\s+to\\s+you|has\\s+paid|has\\s+sent\\s+(?:you\\s+)?(?:rs\\.?|inr\\.?|₹)|money\\s+received|payment\\s+received|received\\s+from|credited\\s+by|credited\\s+with|credited\\s+to|credit\\s*(?:by|of|for|to|with|in|alert|:|rs\\.?|inr\\.?|₹)|has\\s+a\\s+credit|cr\\.?(?:\\s+(?:by|to|of|with|for|in|rs\\.?|inr\\.?|₹|\\d)|\\s*[:\\-]\\s*(?:rs\\.?|inr\\.?|₹|\\d))|upi[\\s\\-]*cr\\b|amt\\s+credited|upi\\s+credit|transferred\\s+to\\s+your|settled\\s+to\\s+your|added\\s+to\\s+your|money\\s+transfer\\s*[:\\-]\\s*(?:rs\\.?|inr\\.?|₹))",
         Pattern.CASE_INSENSITIVE
     );
 
     // Strip trailing available/total/closing balance so "credited by 1.00. Bal:Rs 500" extracts 1.00, not 500
     private static final Pattern BALANCE_TAIL_PATTERN = Pattern.compile(
-        "(?:\\b(?:avl\\.?|avail\\.?|available|total|clear|closing|curr(?:ent)?)\\s*bal(?:ance)?|\\bavlbal|\\bbal(?:ance)?\\s*(?:is|:|-|rs\\.?|inr|₹)).*$",
+        "(?:\\b(?:avl\\.?|avail\\.?|available|total|clear|closing|curr(?:ent)?)\\s*bal(?:ance)?|\\bavlbal|\\bbal(?:ance)?\\s*(?:is|:|-|rs\\.?|inr\\.?|₹)).*$",
         Pattern.CASE_INSENSITIVE
     );
 
     private static final Pattern[] AMOUNT_PATTERNS = new Pattern[] {
-        // Explicit currency prefix: Rs. 250.00, INR 1250.50, ₹1,00,000
-        Pattern.compile("(?:rs\\.?|inr|₹)\\s*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        // Explicit currency prefix: Rs. 250.00, INR 1250.50, INR.500, Rs:250, ₹1,00,000
+        Pattern.compile("(?:rs\\.?|inr\\.?|₹)[:\\s]*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
         // SBI & Indian bank format without currency symbol: "credited by 1.00", "credited with 1250.50", "received 250"
-        Pattern.compile("(?:received|credited|deposited|paid\\s+you|sent\\s+you|cr\\.?)\\s+(?:(?:by|with|of|for)\\s+)?(?:rs\\.?|inr|₹)?\\s*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        Pattern.compile("(?:received|credited|deposited|paid\\s+you|sent\\s+you|cr\\.?)\\s+(?:(?:by|with|of|for)\\s+)?(?:rs\\.?|inr\\.?|₹)?[:\\s]*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
         // Currency suffix: 250 Rs, 1250.50 INR, 50 rupees
-        Pattern.compile("([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)\\s*(?:rs\\.?|inr|rupees?)", Pattern.CASE_INSENSITIVE)
+        Pattern.compile("([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)\\s*(?:rs\\.?|inr\\.?|rupees?|₹)", Pattern.CASE_INSENSITIVE)
     };
 
     private static final Pattern UTR_PATTERN = Pattern.compile(
-        "(?:utr|upi\\s*ref(?:\\.?\\s*no\\.?)?|ref(?:\\.?\\s*no\\.?)?|refno|rrn|txn\\s*id)[:\\s#-]*([A-Za-z0-9]{8,24})|\\bupi[/\\-](\\d{10,20})\\b",
+        "(?:utr|upi\\s*ref(?:\\.?\\s*(?:no|id)\\.?)?|ref(?:\\.?\\s*(?:no|id)\\.?)?|refno|rrn|txn\\s*(?:id|ref))[:\\s#-]*([A-Za-z0-9]{8,24})|\\b(?:upi|imps)(?:[/\\-:]+(?:p2a|p2m|p2p|cr|dr))?[/\\-:]+(\\d{10,20})\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    // Fallback bare 12-digit UTR (NPCI standard) when not preceded by helpline/call/toll/+91
+    private static final Pattern BARE_12_DIGIT_UTR_PATTERN = Pattern.compile(
+        "(?<!\\+)(?<!\\d)(\\d{12})(?!\\d)"
+    );
+    private static final Pattern HELPLINE_BEFORE_PATTERN = Pattern.compile(
+        "(?:call|dial|helpline|toll[\\s-]?free|sms|contact|ph|tel|\\+91)\\s*[:\\-]?\\s*$",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -280,7 +304,8 @@ public final class PaymentNotificationParser {
             return new ParseOutcome(null, "excluded_chat");
         }
 
-        boolean isSmsApp = isSmsAppPackage(packageName, lowerPkg);
+        boolean isDirectSmsBroadcast = "sms_broadcast".equals(lowerPkg);
+        boolean isSmsApp = isDirectSmsBroadcast || isSmsAppPackage(packageName, lowerPkg);
         boolean isUpiApp = !isSmsApp && isUpiOrBankPackage(packageName, lowerPkg);
 
         if (isUpiApp && !allowUpiApps) return new ParseOutcome(null, "upi_disabled");
@@ -295,18 +320,18 @@ public final class PaymentNotificationParser {
             return new ParseOutcome(null, "too_short");
         }
 
-        // For SMS notifications, strictly verify the sender is a bank/UPI header and NOT a personal number
+        // For SMS notifications/broadcasts, strictly verify the sender is a bank/UPI header and NOT a personal number
         if (isSmsApp) {
             boolean senderOk =
-                isOfficialBankSmsSender(safeTitle, safeBody) ||
-                (!safeAlt.isEmpty() && isOfficialBankSmsSender(safeAlt, safeBody));
+                isOfficialBankSmsSender(safeTitle, safeBody, isDirectSmsBroadcast) ||
+                (!safeAlt.isEmpty() && isOfficialBankSmsSender(safeAlt, safeBody, isDirectSmsBroadcast));
             if (!senderOk) {
                 return new ParseOutcome(null, "ignored_sender:" + safeTitle);
             }
         }
 
-        // Block OTPs and outgoing debits/requests
-        if (OTP_PATTERN.matcher(combined).find()) {
+        // Always block explicit OTPs and outgoing debits/requests
+        if (STRICT_OTP_PATTERN.matcher(combined).find()) {
             return new ParseOutcome(null, "blocked_otp");
         }
         if (HARD_DEBIT_PATTERN.matcher(combined).find()) {
@@ -316,16 +341,24 @@ public final class PaymentNotificationParser {
         // Must clearly state a credit / received payment
         boolean hasCredit = CREDIT_PATTERN.matcher(combined).find();
         if (!hasCredit) {
+            if (SOFT_OTP_PATTERN.matcher(combined).find()) {
+                return new ParseOutcome(null, "blocked_otp");
+            }
             return new ParseOutcome(null, "no_credit_keyword");
         }
 
         // Guard against outgoing phrases unless message explicitly confirms incoming credit
-        if (SOFT_OUTGOING_PATTERN.matcher(combined).find() && !combined.toLowerCase(Locale.ROOT).contains("credited") && !combined.toLowerCase(Locale.ROOT).contains("received")) {
+        if (SOFT_OUTGOING_PATTERN.matcher(combined).find()
+            && !combined.toLowerCase(Locale.ROOT).contains("credited")
+            && !combined.toLowerCase(Locale.ROOT).contains("received")) {
             return new ParseOutcome(null, "blocked_outgoing");
         }
 
         double amount = extractAmount(combined);
         if (amount <= 0 || amount > 10_000_000d) {
+            if (SOFT_OTP_PATTERN.matcher(combined).find()) {
+                return new ParseOutcome(null, "blocked_otp");
+            }
             return new ParseOutcome(null, "no_amount_found");
         }
 
@@ -390,10 +423,18 @@ public final class PaymentNotificationParser {
     }
 
     public static boolean isOfficialBankSmsSender(String senderRaw) {
-        return isOfficialBankSmsSender(senderRaw, "");
+        return isOfficialBankSmsSender(senderRaw, "", false);
     }
 
     public static boolean isOfficialBankSmsSender(String senderRaw, String bodyRaw) {
+        return isOfficialBankSmsSender(senderRaw, bodyRaw, false);
+    }
+
+    public static boolean isOfficialBankSmsSender(
+        String senderRaw,
+        String bodyRaw,
+        boolean isDirectGsmBroadcast
+    ) {
         if (senderRaw == null) return false;
         String sender = senderRaw.trim().toUpperCase(Locale.ROOT);
         if (sender.length() < 3 || sender.length() > 40) return false;
@@ -408,7 +449,7 @@ public final class PaymentNotificationParser {
             }
         }
 
-        // Official Indian TRAI DLT header format (e.g., AX-INDUSB, VM-HDFCBK-S, CP-SIB-S)
+        // Official Indian TRAI DLT header format (e.g., AX-INDUSB, VM-HDFCBK-S, CP-SIB-S, 50-HDFCBK-S)
         if (DLT_SENDER_PATTERN.matcher(sender).matches()) {
             return true;
         }
@@ -416,6 +457,16 @@ public final class PaymentNotificationParser {
         // Official 5-6 digit Indian bank SMS shortcodes (e.g. 567676, 56161) only with banking body context
         if (SHORTCODE_PATTERN.matcher(sender).matches() && bodyRaw != null) {
             return BANK_BODY_CONTEXT_PATTERN.matcher(bodyRaw).find();
+        }
+
+        // Direct GSM SMS broadcasts deliver raw carrier originatingAddress (never Contact display names).
+        // Any pure alphanumeric DLT sender ID (no spaces, 2+ letters, no 7+ digit phone number)
+        // combined with clear banking context in the SMS body is an official telecom-registered bank/business header.
+        if (isDirectGsmBroadcast
+            && GSM_ALPHANUMERIC_HEADER_PATTERN.matcher(sender).matches()
+            && bodyRaw != null
+            && BANK_BODY_CONTEXT_PATTERN.matcher(bodyRaw).find()) {
+            return true;
         }
 
         return false;
@@ -458,6 +509,16 @@ public final class PaymentNotificationParser {
                     return trimmed;
                 }
             }
+        }
+        // Fallback: NPCI standard 12-digit UTR (skipping phone/helpline numbers)
+        Matcher bareMatcher = BARE_12_DIGIT_UTR_PATTERN.matcher(text);
+        while (bareMatcher.find()) {
+            int start = bareMatcher.start(1);
+            String prefix = text.substring(Math.max(0, start - 20), start);
+            if (HELPLINE_BEFORE_PATTERN.matcher(prefix).find()) {
+                continue;
+            }
+            return bareMatcher.group(1);
         }
         return "";
     }

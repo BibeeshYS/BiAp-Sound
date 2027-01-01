@@ -436,12 +436,28 @@ export async function updateMerchantProfile(
           }
         }
       }
-    } else if (finalUpi && typeof sanitized.shopName === 'string' && sanitized.shopName !== existing.shopName) {
+    } else if (finalUpi) {
       const key = toUpiRegistryKey(finalUpi);
-      const regSnap = await getDoc(doc(db, 'upiRegistry', key));
-      if (regSnap.exists() && (regSnap.data() as { ownerUid?: string }).ownerUid === uid) {
-        batch.update(doc(db, 'upiRegistry', key), {
-          shopName: sanitized.shopName,
+      const regRef = doc(db, 'upiRegistry', key);
+      const regSnap = await getDoc(regRef);
+      const shopLabel = (typeof sanitized.shopName === 'string' ? sanitized.shopName : existing.shopName)
+        .trim()
+        .slice(0, VALIDATION.SHOP_NAME_MAX) || 'My Shop';
+      if (!regSnap.exists()) {
+        batch.set(regRef, {
+          upiId: finalUpi,
+          ownerUid: uid,
+          shopName: shopLabel,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else if (
+        (regSnap.data() as { ownerUid?: string }).ownerUid === uid &&
+        typeof sanitized.shopName === 'string' &&
+        sanitized.shopName !== existing.shopName
+      ) {
+        batch.update(regRef, {
+          shopName: shopLabel,
           updatedAt: serverTimestamp(),
         });
       }
@@ -629,6 +645,7 @@ export async function recordPayment(uid: string, input: CreatePaymentInput): Pro
       //    exact same amount, replace it cleanly with the canonical UTR-keyed doc so both Owner
       //    and Counter phones see strictly ONE transaction with the official UTR.
       let replacedRecentTempDocId: string | null = null;
+      let replacedTempData: Partial<PaymentRecord> | null = null;
       try {
         const recentQ = query(
           collection(db, 'merchants', uid, 'payments'),
@@ -644,9 +661,10 @@ export async function recordPayment(uid: string, input: CreatePaymentInput): Pro
           const isTempAuto =
             d.id.startsWith('p_') &&
             typeof data.referenceId === 'string' &&
-            data.referenceId.toUpperCase().startsWith('AUTO_');
+            data.referenceId.toUpperCase().startsWith('AUTO');
           if (isTempAuto && createdMs > 0 && nowMs - createdMs <= 90_000) {
             replacedRecentTempDocId = d.id;
+            replacedTempData = data;
             break;
           }
         }
@@ -655,6 +673,14 @@ export async function recordPayment(uid: string, input: CreatePaymentInput): Pro
       }
 
       if (replacedRecentTempDocId) {
+        const isGenericProvider = /^(bank upi|bank upi sms|upi)$/i.test(provider);
+        const mergedProvider =
+          isGenericProvider && replacedTempData?.provider && replacedTempData.provider.trim()
+            ? replacedTempData.provider.trim().slice(0, VALIDATION.PROVIDER_MAX)
+            : provider;
+        const mergedPayerName =
+          payerName || (replacedTempData?.payerName || '').trim().slice(0, VALIDATION.PAYER_NAME_MAX);
+
         const batch = writeBatch(db);
         batch.delete(doc(db, 'merchants', uid, 'payments', replacedRecentTempDocId));
         batch.set(ref, {
@@ -663,8 +689,8 @@ export async function recordPayment(uid: string, input: CreatePaymentInput): Pro
           amount,
           currency: input.currency,
           method: input.method,
-          provider,
-          payerName,
+          provider: mergedProvider,
+          payerName: mergedPayerName,
           cardLast4,
           referenceId,
           note,

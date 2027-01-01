@@ -315,7 +315,7 @@ function ConsoleApp() {
   const onFreeTrial = isFreeTrialPlan(effectiveProfile);
 
   const announcedIdsRef = useRef<Set<string>>(new Set());
-  const recentSpokenAmountsRef = useRef<Map<number, number>>(new Map());
+  const recentSpokenAmountsRef = useRef<Map<number, { ts: number; ref: string }>>(new Map());
   const suppressWebVoiceRefsRef = useRef<Set<string>>(new Set());
   const paymentsRef = useRef<PaymentRecord[]>(payments);
   const speakerEnabledRef = useRef<boolean>(speakerEnabled);
@@ -463,6 +463,9 @@ function ConsoleApp() {
         setMyRechargeRequests([]);
         setOwnerRechargeRequests([]);
         setAutoApprovedNotice(null);
+        setMutedArrivalBanner(null);
+        setAuthError(null);
+        setSigningIn(false);
         setShowRenewScreen(false);
         setShowExpiryPopup(false);
         setActiveNav('counter');
@@ -471,7 +474,10 @@ function ConsoleApp() {
         processedAutoApproveIdsRef.current.clear();
         announcedIdsRef.current.clear();
         recentSpokenAmountsRef.current.clear();
+        suppressWebVoiceRefsRef.current.clear();
         voiceEngine.stop();
+        void syncNativeAlertConfig({ enabled: false });
+        void drainPendingNativePayments();
       }
     });
     return unsubscribe;
@@ -567,14 +573,22 @@ function ConsoleApp() {
         }
 
         // Prevent rapid double-speaking if an AUTO_ notification and Bank SMS UTR arrive seconds apart
+        // for the SAME payment, while ALWAYS speaking two different real-UTR payments of the same amount.
         const now = Date.now();
-        const lastSpokenAt = recentSpokenAmountsRef.current.get(payment.amount) || 0;
-        if (now - lastSpokenAt < 20_000) {
-          return;
+        const incomingRef = (payment.referenceId || '').trim().toUpperCase();
+        const incomingIsRealUtr = Boolean(incomingRef && !incomingRef.startsWith('AUTO'));
+        const lastSpoken = recentSpokenAmountsRef.current.get(payment.amount);
+        if (lastSpoken && now - lastSpoken.ts < 20_000) {
+          const prevIsRealUtr = Boolean(lastSpoken.ref && !lastSpoken.ref.startsWith('AUTO'));
+          const isDistinctRealPayment =
+            incomingIsRealUtr && prevIsRealUtr && incomingRef !== lastSpoken.ref;
+          if (!isDistinctRealPayment) {
+            return;
+          }
         }
 
         if (speakerEnabledRef.current) {
-          recentSpokenAmountsRef.current.set(payment.amount, now);
+          recentSpokenAmountsRef.current.set(payment.amount, { ts: now, ref: incomingRef });
           voiceEngine.enqueue(
             {
               id: payment.id,
@@ -828,7 +842,7 @@ function ConsoleApp() {
   // Mirror seller voice settings & prepaid expiry into Android SharedPreferences for background TTS
   // Automatically pauses native background alerts on linked Counter Phones, expired plans, or blocked versions
   useEffect(() => {
-    if (isVersionBlocked || isCounterDevice) {
+    if (!user || isVersionBlocked || isCounterDevice) {
       void syncNativeAlertConfig({ enabled: false });
       return;
     }
@@ -846,7 +860,7 @@ function ConsoleApp() {
       ),
       validUntilMs: effectiveProfile.subscriptionValidUntilMs,
     });
-  }, [effectiveProfile, speakerEnabled, isPrepaidLocked, isVersionBlocked, isCounterDevice, isOwner, subscriptionConfig.prepaidEnabled]);
+  }, [user, effectiveProfile, speakerEnabled, isPrepaidLocked, isVersionBlocked, isCounterDevice, isOwner, subscriptionConfig.prepaidEnabled]);
 
   // Show expiry popup ONCE per login session and send daily app notification during the 3-day pre-expiry window
   useEffect(() => {
@@ -1098,6 +1112,8 @@ function ConsoleApp() {
 
   const handleSignOut = async () => {
     voiceEngine.stop();
+    await syncNativeAlertConfig({ enabled: false }).catch(() => {});
+    await drainPendingNativePayments().catch(() => {});
     await signOutMerchant();
   };
 
@@ -1144,6 +1160,7 @@ function ConsoleApp() {
     if (!uid || !effectiveProfile) {
       throw new Error('Shop profile is not ready yet.');
     }
+    await syncLegacyUpiAndCounterState(uid, effectiveProfile);
     return generateCounterPairingCode(uid, effectiveProfile);
   };
 
@@ -1403,10 +1420,28 @@ function ConsoleApp() {
 
   if (!counterLinkResolved || !effectiveProfile || !configLoaded) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-        <p className="text-sm font-medium text-slate-500">
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6 gap-4 text-center">
+        <p className="text-sm font-medium text-slate-600">
           {isCounterDevice ? 'Connecting to shop soundbox...' : 'Loading your UPI account...'}
         </p>
+        {isCounterDevice && (
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => void handleUnlinkCounterDevice()}
+              className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+            >
+              Unlink Counter Phone
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="px-3.5 py-2 text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+            >
+              Sign out
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -1779,9 +1814,14 @@ function ConsoleApp() {
               nativeStatus={nativeStatus}
               onClearSharedSms={handleClearSharedSms}
               onOpenNotificationAccess={handleOpenNotificationAccess}
+              onOpenAppInfoSettings={handleOpenAppInfoSettings}
               onRequestSmsPermission={handleRequestSmsPermission}
               onToggleNativeSource={handleToggleNativeSource}
-              onTestNativeVoice={handleTestNativeVoice}
+              onTestNativeVoice={async () => {
+                const res = await handleTestNativeVoice();
+                await refreshNativeStatus();
+                return res;
+              }}
               onToggleSpeaker={handleToggleSpeaker}
               onQuickLanguageChange={handleQuickLanguageChange}
               onRecordPayment={handleRecordPayment}

@@ -43,7 +43,7 @@ if (!manifest.includes('android.permission.WAKE_LOCK')) {
 }
 
 if (!manifest.includes('android.permission.RECEIVE_SMS')) {
-  const smsPermBlock = `<uses-permission android:name="android.permission.RECEIVE_SMS" />\n    <uses-feature android:name="android.hardware.telephony" android:required="false" />`;
+  const smsPermBlock = `<uses-permission android:name="android.permission.RECEIVE_SMS" />\n    <uses-permission android:name="android.permission.READ_SMS" />\n    <uses-feature android:name="android.hardware.telephony" android:required="false" />`;
   if (/<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/.test(manifest)) {
     manifest = manifest.replace(
       /<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/,
@@ -55,6 +55,11 @@ if (!manifest.includes('android.permission.RECEIVE_SMS')) {
       `    ${smsPermBlock}\n\n    <application`
     );
   }
+} else if (!manifest.includes('android.permission.READ_SMS')) {
+  manifest = manifest.replace(
+    /<uses-permission android:name="android\.permission\.RECEIVE_SMS"\s*\/>/,
+    `<uses-permission android:name="android.permission.RECEIVE_SMS" />\n    <uses-permission android:name="android.permission.READ_SMS" />`
+  );
 }
 
 if (!manifest.includes('android.permission.POST_NOTIFICATIONS')) {
@@ -77,6 +82,7 @@ if (!manifest.includes('android.intent.action.TTS_SERVICE')) {
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
+        <package android:name="com.google.android.tts" />
     </queries>
 `;
   manifest = manifest.replace(/<\/manifest>/, `${ttsQueryBlock}</manifest>`);

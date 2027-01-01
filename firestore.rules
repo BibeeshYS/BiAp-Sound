@@ -641,6 +641,7 @@ service cloud.firestore {
             && (
               incoming().upiId == existing().upiId
               || incoming().upiId == ''
+              || upiKeyOf(incoming().upiId) == upiKeyOf(existing().upiId)
               || ownsUpiRegistryAfter(incoming().upiId, request.auth.uid)
             )
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -659,9 +660,9 @@ service cloud.firestore {
       match /counterState/{stateId} {
         function matchesAuthoritativeMerchantValidity() {
           return existsAfter(/databases/$(database)/documents/merchants/$(merchantId))
-            && incoming().subscriptionStatus == getAfter(/databases/$(database)/documents/merchants/$(merchantId)).data.subscriptionStatus
-            && incoming().subscriptionValidUntilMs == getAfter(/databases/$(database)/documents/merchants/$(merchantId)).data.subscriptionValidUntilMs
-            && incoming().subscriptionPlanLabel == getAfter(/databases/$(database)/documents/merchants/$(merchantId)).data.subscriptionPlanLabel;
+            && incoming().subscriptionStatus == getAfter(/databases/$(database)/documents/merchants/$(merchantId)).data.get('subscriptionStatus', 'inactive')
+            && incoming().subscriptionValidUntilMs == getAfter(/databases/$(database)/documents/merchants/$(merchantId)).data.get('subscriptionValidUntilMs', 0)
+            && incoming().subscriptionPlanLabel == getAfter(/databases/$(database)/documents/merchants/$(merchantId)).data.get('subscriptionPlanLabel', '');
         }
 
         allow get: if isSignedIn()

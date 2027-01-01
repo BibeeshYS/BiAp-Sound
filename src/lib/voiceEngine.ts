@@ -392,6 +392,7 @@ class SoundboxVoiceEngine {
   private currentAlert: VoiceAlertPayload | null = null;
   private currentPhrase = '';
   private fallbackNotice: string | null = null;
+  private runId = 0;
   private listeners = new Set<StateListener>();
 
   public subscribe(listener: StateListener): () => void {
@@ -557,6 +558,7 @@ class SoundboxVoiceEngine {
   }
 
   public stop() {
+    this.runId += 1;
     this.queue = [];
     if (isNativeAndroidApp()) {
       void stopNativeSpeaking();
@@ -662,6 +664,7 @@ class SoundboxVoiceEngine {
   }
 
   private async processNext() {
+    const myRunId = this.runId;
     const next = this.queue.shift();
     if (!next) {
       this.speaking = false;
@@ -693,6 +696,7 @@ class SoundboxVoiceEngine {
           announceMethod: prefs.announceMethod,
           playChime: prefs.chimeStyle !== 'none',
         });
+        if (myRunId !== this.runId) return;
         if (nativeResult.phrase) {
           this.currentPhrase = nativeResult.phrase;
         }
@@ -703,18 +707,19 @@ class SoundboxVoiceEngine {
         this.emit();
         if (!nativeResult.ok) {
           await this.playChime(prefs.chimeStyle, prefs.voiceVolume, payload.method);
+          if (myRunId !== this.runId) return;
         }
       }
     } else {
       const voices = await this.ensureVoicesLoaded();
+      if (myRunId !== this.runId) return;
       const plan = this.resolveBrowserSpeechPlan(payload, prefs, voices);
       this.currentPhrase = plan.phrase;
       this.fallbackNotice = plan.fallbackNotice;
       this.emit();
 
       await this.playChime(prefs.chimeStyle, prefs.voiceVolume, payload.method);
-
-      if (!this.speaking) {
+      if (myRunId !== this.runId || !this.speaking) {
         return;
       }
 
@@ -755,8 +760,11 @@ class SoundboxVoiceEngine {
       }
     }
 
+    if (myRunId !== this.runId) return;
+
     if (this.queue.length > 0) {
       await new Promise((r) => window.setTimeout(r, 250));
+      if (myRunId !== this.runId) return;
       void this.processNext();
     } else {
       this.speaking = false;
