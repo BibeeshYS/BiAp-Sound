@@ -49,6 +49,18 @@ export interface NativeVoiceTestResult {
   phrase: string;
 }
 
+export interface NativeSpeakOptions {
+  amount: number;
+  provider?: string;
+  payerName?: string;
+  language?: VoiceLanguageCode;
+  voiceRate?: number;
+  voiceVolume?: number;
+  announcePayer?: boolean;
+  announceMethod?: boolean;
+  playChime?: boolean;
+}
+
 interface CapacitorPluginHandle {
   remove: () => Promise<void> | void;
 }
@@ -62,6 +74,13 @@ interface PaymentAlertCapacitorPlugin {
   updateConfig: (config: NativeAlertConfig) => Promise<void>;
   drainPendingPayments: () => Promise<{ payments: NativeDetectedPayment[] }>;
   testNativeVoice: () => Promise<NativeVoiceTestResult>;
+  speakPayment?: (options: NativeSpeakOptions) => Promise<{
+    ok: boolean;
+    phrase?: string;
+    resolvedLanguage?: string;
+    status?: string;
+  }>;
+  stopSpeaking?: () => Promise<void>;
   addListener?: (
     eventName: 'paymentDetected' | 'paymentSpeechFallback' | 'googleAuthCallback',
     callback: (payload: never) => void
@@ -175,6 +194,27 @@ export async function testNativeBackgroundVoice(): Promise<NativeVoiceTestResult
       mediaVolumePercent: 100,
       phrase: '',
     };
+  }
+}
+
+export async function speakNativePayment(options: NativeSpeakOptions): Promise<boolean> {
+  const plugin = getPlugin();
+  if (!plugin?.speakPayment) return false;
+  try {
+    const res = await plugin.speakPayment(options);
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function stopNativeSpeaking(): Promise<void> {
+  const plugin = getPlugin();
+  if (!plugin?.stopSpeaking) return;
+  try {
+    await plugin.stopSpeaking();
+  } catch {
+    // Ignore stop error
   }
 }
 

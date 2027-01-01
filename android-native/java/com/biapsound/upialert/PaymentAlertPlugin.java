@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.text.TextUtils;
 
 import androidx.activity.result.IntentSenderRequest;
@@ -502,6 +503,228 @@ public class PaymentAlertPlugin extends Plugin {
             ret.put("status", "tts_exception");
             call.resolve(ret);
         }
+    }
+
+    @PluginMethod
+    public void speakPayment(PluginCall call) {
+        Context appCtx = getContext().getApplicationContext();
+        SharedPreferences prefs = getContext().getSharedPreferences(
+            PaymentNotificationListenerService.PREFS_NAME,
+            Context.MODE_PRIVATE
+        );
+
+        Double amountObj = call.getDouble("amount", 0.0d);
+        double amount = amountObj != null ? amountObj : 0.0d;
+        String provider = call.getString("provider", "UPI");
+        String payerName = call.getString("payerName", "");
+        String language = call.getString(
+            "language",
+            prefs.getString(PaymentNotificationListenerService.KEY_LANGUAGE, "en-IN")
+        );
+        Float rateObj = call.getFloat(
+            "voiceRate",
+            prefs.getFloat(PaymentNotificationListenerService.KEY_VOICE_RATE, 1.0f)
+        );
+        Float volObj = call.getFloat(
+            "voiceVolume",
+            prefs.getFloat(PaymentNotificationListenerService.KEY_VOICE_VOLUME, 1.0f)
+        );
+        boolean announcePayer = Boolean.TRUE.equals(
+            call.getBoolean(
+                "announcePayer",
+                prefs.getBoolean(PaymentNotificationListenerService.KEY_ANNOUNCE_PAYER, true)
+            )
+        );
+        boolean announceMethod = Boolean.TRUE.equals(
+            call.getBoolean(
+                "announceMethod",
+                prefs.getBoolean(PaymentNotificationListenerService.KEY_ANNOUNCE_METHOD, true)
+            )
+        );
+        boolean playChime = Boolean.TRUE.equals(call.getBoolean("playChime", true));
+
+        // Sync latest prefs so prepareLanguageAndPhrase uses the exact requested settings
+        prefs.edit()
+            .putString(PaymentNotificationListenerService.KEY_LANGUAGE, language != null ? language : "en-IN")
+            .putFloat(PaymentNotificationListenerService.KEY_VOICE_RATE, rateObj != null ? rateObj : 1.0f)
+            .putFloat(PaymentNotificationListenerService.KEY_VOICE_VOLUME, volObj != null ? volObj : 1.0f)
+            .putBoolean(PaymentNotificationListenerService.KEY_ANNOUNCE_PAYER, announcePayer)
+            .putBoolean(PaymentNotificationListenerService.KEY_ANNOUNCE_METHOD, announceMethod)
+            .apply();
+
+        PaymentNotificationParser.ParsedPayment payment = new PaymentNotificationParser.ParsedPayment(
+            amount,
+            provider != null ? provider : "UPI",
+            payerName != null ? payerName : "",
+            "",
+            "upi_app",
+            "",
+            "in_app_" + System.currentTimeMillis()
+        );
+
+        float rate = rateObj != null ? rateObj : 1.0f;
+        float volume = volObj != null ? volObj : 1.0f;
+        Handler mainHandler = new Handler(Looper.getMainLooper());
+
+        if (testTts != null) {
+            try {
+                testTts.stop();
+                testTts.shutdown();
+            } catch (Exception ignored) {
+                // Ignore
+            }
+            testTts = null;
+        }
+
+        mainHandler.post(() -> runInAppNativeSpeech(
+            appCtx,
+            prefs,
+            payment,
+            rate,
+            volume,
+            playChime,
+            mainHandler,
+            call,
+            null
+        ));
+    }
+
+    private void runInAppNativeSpeech(
+        Context appCtx,
+        SharedPreferences prefs,
+        PaymentNotificationParser.ParsedPayment payment,
+        float rate,
+        float volume,
+        boolean playChime,
+        Handler mainHandler,
+        PluginCall call,
+        String enginePkg
+    ) {
+        TextToSpeech.OnInitListener listener = status -> mainHandler.post(() -> {
+            if (status != TextToSpeech.SUCCESS && enginePkg == null) {
+                if (testTts != null) {
+                    try {
+                        testTts.shutdown();
+                    } catch (Exception ignored) {
+                        // Ignore
+                    }
+                    testTts = null;
+                }
+                runInAppNativeSpeech(
+                    appCtx,
+                    prefs,
+                    payment,
+                    rate,
+                    volume,
+                    playChime,
+                    mainHandler,
+                    call,
+                    "com.google.android.tts"
+                );
+                return;
+            }
+
+            if (status != TextToSpeech.SUCCESS || testTts == null) {
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                ret.put("status", "tts_init_failed_" + status);
+                call.resolve(ret);
+                return;
+            }
+
+            testTts.setAudioAttributes(
+                new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            );
+
+            PaymentNotificationListenerService.SpeechPlan plan =
+                PaymentNotificationListenerService.prepareLanguageAndPhrase(testTts, payment, prefs);
+
+            testTts.setSpeechRate(Math.max(0.75f, Math.min(1.35f, rate)));
+            Bundle params = new Bundle();
+            params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+            params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, Math.max(0.2f, Math.min(1.0f, volume)));
+
+            final String utteranceId = "biapsound_inapp_" + System.currentTimeMillis();
+            final boolean[] resolved = new boolean[] { false };
+            Runnable finishCall = () -> {
+                if (!resolved[0]) {
+                    resolved[0] = true;
+                    JSObject ret = new JSObject();
+                    ret.put("ok", true);
+                    ret.put("phrase", plan.phrase);
+                    ret.put("resolvedLanguage", plan.resolvedLanguage);
+                    call.resolve(ret);
+                }
+            };
+
+            testTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                @Override
+                public void onStart(String id) {
+                    // Started
+                }
+
+                @Override
+                public void onDone(String id) {
+                    if (utteranceId.equals(id)) {
+                        mainHandler.post(finishCall);
+                    }
+                }
+
+                @Override
+                public void onError(String id) {
+                    if (utteranceId.equals(id)) {
+                        mainHandler.post(finishCall);
+                    }
+                }
+            });
+
+            if (playChime) {
+                PaymentNotificationListenerService.playPaymentChime(mainHandler);
+                testTts.playSilentUtterance(220L, TextToSpeech.QUEUE_FLUSH, "biapsound_inapp_gap");
+                int speakCode = testTts.speak(plan.phrase, TextToSpeech.QUEUE_ADD, params, utteranceId);
+                if (speakCode != TextToSpeech.SUCCESS) {
+                    mainHandler.post(finishCall);
+                    return;
+                }
+            } else {
+                int speakCode = testTts.speak(plan.phrase, TextToSpeech.QUEUE_FLUSH, params, utteranceId);
+                if (speakCode != TextToSpeech.SUCCESS) {
+                    mainHandler.post(finishCall);
+                    return;
+                }
+            }
+
+            // Safety timeout in case TTS engine omits onDone callback
+            mainHandler.postDelayed(finishCall, 8500L);
+        });
+
+        try {
+            if (enginePkg != null) {
+                testTts = new TextToSpeech(appCtx, listener, enginePkg);
+            } else {
+                testTts = new TextToSpeech(appCtx, listener);
+            }
+        } catch (Exception e) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("status", "tts_exception");
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void stopSpeaking(PluginCall call) {
+        if (testTts != null) {
+            try {
+                testTts.stop();
+            } catch (Exception ignored) {
+                // Ignore
+            }
+        }
+        call.resolve();
     }
 
     private boolean isNotificationListenerEnabled(Context context) {

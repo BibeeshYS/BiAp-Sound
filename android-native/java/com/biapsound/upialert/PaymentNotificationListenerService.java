@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Parcelable;
 import android.os.PowerManager;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
@@ -52,6 +53,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     private static final long DEDUP_WINDOW_MS = 90_000L;
     private static final int MAX_PENDING_QUEUE = 50;
     private static final long NOTIFICATION_SPEECH_DELAY_MS = 450L;
+    private static final long TTS_STALE_REFRESH_MS = 45_000L;
 
     private static final Map<String, Long> recentDedupMap = new HashMap<>();
 
@@ -93,6 +95,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     private volatile boolean ttsInitializing = false;
     private volatile boolean ttsInitFailed = false;
     private boolean triedGoogleTtsFallback = false;
+    private long lastTtsActivityMs = 0L;
     private int ttsRetryCount = 0;
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
@@ -154,6 +157,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
                 ttsReady = true;
                 ttsInitFailed = false;
                 triedGoogleTtsFallback = false;
+                lastTtsActivityMs = System.currentTimeMillis();
                 configureTtsAudio();
                 flushSpeechQueueOnMainThread();
             } else if (preferredEngine == null && !triedGoogleTtsFallback) {
@@ -202,16 +206,28 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             @Override
             public void onDone(String utteranceId) {
                 mainHandler.post(() -> {
+                    if (utteranceId != null && utteranceId.startsWith("biapsound_gap_")) {
+                        // Do NOT release audio focus when the pre-speech chime gap finishes
+                        return;
+                    }
                     inflightUtterances.remove(utteranceId);
-                    releaseAudioFocus();
+                    lastTtsActivityMs = System.currentTimeMillis();
+                    if (inflightUtterances.isEmpty()) {
+                        releaseAudioFocus();
+                    }
                 });
             }
 
             @Override
             public void onError(String utteranceId) {
                 mainHandler.post(() -> {
+                    if (utteranceId != null && utteranceId.startsWith("biapsound_gap_")) {
+                        return;
+                    }
                     JSONObject failedPayload = inflightUtterances.remove(utteranceId);
-                    releaseAudioFocus();
+                    if (inflightUtterances.isEmpty()) {
+                        releaseAudioFocus();
+                    }
                     if (failedPayload != null) {
                         PaymentAlertPlugin.emitSpeechFallback(failedPayload);
                     }
@@ -323,6 +339,39 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             ? bigTextCs.toString()
             : (textCs != null ? textCs.toString() : "");
 
+        // Google Messages & Samsung Messages often place the latest SMS inside EXTRA_MESSAGES
+        Parcelable[] msgParcelables = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+        if (msgParcelables != null && msgParcelables.length > 0) {
+            Parcelable latest = msgParcelables[msgParcelables.length - 1];
+            if (latest instanceof Bundle) {
+                Bundle msgBundle = (Bundle) latest;
+                CharSequence latestText = msgBundle.getCharSequence("text");
+                if (latestText != null && latestText.length() > 0) {
+                    body = latestText.toString();
+                }
+                if (title.isEmpty()) {
+                    CharSequence sender = msgBundle.getCharSequence("sender");
+                    if (sender != null && sender.length() > 0) {
+                        title = sender.toString();
+                    }
+                }
+            }
+        } else {
+            // InboxStyle notifications store individual lines in EXTRA_TEXT_LINES
+            CharSequence[] textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+            if (textLines != null && textLines.length > 0) {
+                for (int i = textLines.length - 1; i >= 0; i--) {
+                    if (textLines[i] != null && textLines[i].length() > 0) {
+                        String candidateLine = textLines[i].toString().trim();
+                        if (candidateLine.length() > body.length()) {
+                            body = candidateLine;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         PaymentNotificationParser.ParsedPayment parsed = PaymentNotificationParser.parse(
             packageName,
             title,
@@ -348,7 +397,15 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     private void enqueueAndSpeakOnMainThread(QueuedAnnouncement item) {
         if (item == null || item.payment == null) return;
         speechQueue.offer(item);
-        if (!ttsReady || tts == null) {
+
+        // Refresh TTS binder if idle for >45s (prevents silent OEM background TTS disconnection)
+        boolean isStale =
+            lastTtsActivityMs > 0 &&
+            (System.currentTimeMillis() - lastTtsActivityMs) > TTS_STALE_REFRESH_MS &&
+            inflightUtterances.isEmpty();
+
+        if (!ttsReady || tts == null || isStale) {
+            ttsReady = false;
             triedGoogleTtsFallback = false;
             initTtsOnMainThread();
             return;
@@ -400,11 +457,14 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             requestTransientAudioFocus();
             playPaymentChime(mainHandler);
 
-            // Insert a 220ms silent gap so the 180ms chime finishes cleanly before speech begins
+            // Use QUEUE_FLUSH when idle so no stale utterance can ever stall playback
+            int gapQueueMode = inflightUtterances.isEmpty()
+                ? TextToSpeech.QUEUE_FLUSH
+                : TextToSpeech.QUEUE_ADD;
             String gapId = "biapsound_gap_" + System.currentTimeMillis();
-            tts.playSilentUtterance(220L, TextToSpeech.QUEUE_ADD, gapId);
+            tts.playSilentUtterance(220L, gapQueueMode, gapId);
 
-            String utteranceId = "biapsound_" + System.currentTimeMillis();
+            String utteranceId = "biapsound_msg_" + System.currentTimeMillis();
             int speakResult = tts.speak(
                 plan.phrase,
                 TextToSpeech.QUEUE_ADD,
@@ -415,6 +475,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             if (speakResult == TextToSpeech.SUCCESS) {
                 speechQueue.poll();
                 ttsRetryCount = 0;
+                lastTtsActivityMs = System.currentTimeMillis();
                 boolean spokenAudibly = plan.hasSupportedLanguage;
                 JSONObject payload = toJson(nextItem.payment, nextItem.postTime, spokenAudibly);
                 if (spokenAudibly) {

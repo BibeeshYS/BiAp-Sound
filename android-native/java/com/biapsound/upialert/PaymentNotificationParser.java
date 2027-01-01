@@ -61,14 +61,32 @@ public final class PaymentNotificationParser {
         "com.dreamplug.androidapp",                   // CRED
         "money.super.payments",                       // super.money
         "com.naviapp",                                // Navi UPI
+        "com.mobikwik_new",                           // MobiKwik
+        "com.freecharge.android",                     // Freecharge
+        "com.myairtelapp",                            // Airtel Thanks
+        "com.jio.myjio",                              // MyJio / JioPay
+        "com.fampay.in",                              // FamPay
+        "indwin.c3.shareapp",                         // Slice
+        "money.jupiter",                              // Jupiter
+        "com.epifi.paisa",                            // Fi Money
         "com.sbi.lotusintouch",                       // YONO SBI
+        "com.sbi.SBIFreedomPlus",                     // YONO Lite SBI
         "com.snapwork.hdfc",                          // HDFC Bank
         "com.csam.icici.bank.imobile",                // ICICI iMobile
         "com.axis.mobile",                            // Axis Mobile
         "com.msf.kbank.mobile",                       // Kotak Bank
         "com.canarabank.mobility",                    // Canara ai1
         "com.bankofbaroda.mconnect",                  // bob World
-        "com.Version1"                                // PNB ONE
+        "com.Version1",                               // PNB ONE
+        "com.fedmobile",                              // Federal Bank FedMobile
+        "com.SIBMobile",                              // South Indian Bank SIB Mirror+
+        "com.infrasofttech.indianBank",               // Indian Bank IndOASIS
+        "com.infrasoft.uboi",                         // Union Bank Vyom
+        "com.mgs.induspsp",                           // IndusInd BHIM/Mobile
+        "com.fss.indus",                              // IndusMobile
+        "com.idfcfirstbank.optimus",                  // IDFC FIRST Bank
+        "in.irisbyyes.app",                           // YES BANK IRIS
+        "com.boi.ua.android"                          // BOI Mobile
     ));
 
     // Standard Android SMS apps (strictly filtered by bank sender ID below)
@@ -79,7 +97,14 @@ public final class PaymentNotificationParser {
         "com.android.messaging",
         "com.oneplus.mms",
         "com.coloros.mms",
+        "com.oplus.mms",
         "com.miui.mms",
+        "com.vivo.mms",
+        "com.hihonor.mms",
+        "com.huawei.mms",
+        "com.realme.mms",
+        "com.motorola.messaging",
+        "com.microsoft.android.smsorganizer",
         "com.truecaller"
     ));
 
@@ -94,11 +119,13 @@ public final class PaymentNotificationParser {
     private static final String[] BANK_SENDER_TOKENS = new String[] {
         "HDFCBK", "HDFC", "SBIUPI", "SBIPSG", "SBIINB", "CBSSBI", "SBI",
         "ICICIB", "ICICI", "AXISBK", "AXIS", "KOTAKB", "KOTAK",
-        "YESBNK", "INDUSB", "PNBSMS", "BOBSMS", "CANBNK", "UNIONB",
-        "IDFCFB", "FEDBNK", "PAYTMB", "AIRBNK", "JIOPAY", "RBLBNK",
+        "YESBNK", "INDUSB", "INDUS", "PNBSMS", "PNB", "BOBSMS", "BOB",
+        "CANBNK", "CANARA", "UNIONB", "IDFCFB", "IDFC", "FEDBNK", "FEDERAL",
+        "PAYTMB", "PAYTM", "AIRBNK", "AIRTEL", "JIOPAY", "RBLBNK",
         "IOBCHN", "CENTBK", "MAHABK", "BOIIND", "UCOBNK", "SYNBNK",
-        "INDBNK", "KARB", "CUBANK", "SIBSMS", "BANDHN", "AUBANK",
-        "GPAY", "PHONPE", "BHARPE", "UPI", "BANK", "BNK"
+        "INDBNK", "KARB", "CUBANK", "SIBSMS", "SOUTH INDIAN", "BANDHN",
+        "AUBANK", "IDBIBK", "IDBI", "ESAF", "KGB", "GRAMIN", "EQUITAS",
+        "UJJIVAN", "GPAY", "PHONPE", "PHONEPE", "BHARPE", "UPI", "BANK", "BNK"
     };
 
     private static final Pattern OTP_PATTERN = Pattern.compile(
@@ -148,8 +175,13 @@ public final class PaymentNotificationParser {
     ) {
         if (packageName == null) return null;
 
+        String lowerPkg = packageName.toLowerCase(Locale.ROOT);
         boolean isUpiApp = UPI_APP_PACKAGES.contains(packageName);
-        boolean isSmsApp = SMS_APP_PACKAGES.contains(packageName);
+        boolean isSmsApp =
+            SMS_APP_PACKAGES.contains(packageName) ||
+            lowerPkg.endsWith(".mms") ||
+            lowerPkg.endsWith(".messaging") ||
+            lowerPkg.contains("smsorganizer");
 
         if (isUpiApp && !allowUpiApps) return null;
         if (isSmsApp && !allowBankSms) return null;
@@ -211,7 +243,7 @@ public final class PaymentNotificationParser {
     public static boolean isOfficialBankSmsSender(String senderRaw) {
         if (senderRaw == null) return false;
         String sender = senderRaw.trim().toUpperCase(Locale.ROOT);
-        if (sender.length() < 4 || sender.length() > 24) return false;
+        if (sender.length() < 3 || sender.length() > 36) return false;
 
         // Personal mobile numbers always contain 7+ consecutive digits
         if (PHONE_NUMBER_PATTERN.matcher(sender).find()) return false;

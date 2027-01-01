@@ -5,6 +5,11 @@ import {
   type PaymentMethod,
   type VoiceLanguageCode,
 } from '../types';
+import {
+  isNativeAndroidApp,
+  speakNativePayment,
+  stopNativeSpeaking,
+} from './nativePaymentAlert';
 
 export interface VoiceAlertPayload {
   id: string;
@@ -282,7 +287,9 @@ class SoundboxVoiceEngine {
 
   public stop() {
     this.queue = [];
-    if (this.isSpeechSupported()) {
+    if (isNativeAndroidApp()) {
+      void stopNativeSpeaking();
+    } else if (this.isSpeechSupported()) {
       window.speechSynthesis.cancel();
     }
     this.speaking = false;
@@ -329,47 +336,66 @@ class SoundboxVoiceEngine {
     this.currentPhrase = phrase;
     this.emit();
 
-    await this.playChime(prefs.chimeStyle, prefs.voiceVolume, payload.method);
-
-    if (!this.speaking) {
-      return;
-    }
-
-    if (this.isSpeechSupported() && prefs.voiceVolume > 0) {
-      await new Promise<void>((resolve) => {
-        try {
-          window.speechSynthesis.cancel();
-          const utterance = new SpeechSynthesisUtterance(phrase);
-          utterance.lang = prefs.language;
-          utterance.rate = Math.max(0.6, Math.min(1.5, prefs.voiceRate));
-          utterance.volume = Math.max(0, Math.min(1, prefs.voiceVolume));
-          utterance.pitch = 1.02;
-
-          const voice = this.pickVoice(prefs.language, prefs.voiceURI);
-          if (voice) {
-            utterance.voice = voice;
-          }
-
-          let settled = false;
-          const finish = () => {
-            if (!settled) {
-              settled = true;
-              resolve();
-            }
-          };
-
-          utterance.onend = finish;
-          utterance.onerror = finish;
-          // Safety guard in case browser pauses synthesis in background tab
-          window.setTimeout(finish, 9000);
-
-          window.speechSynthesis.speak(utterance);
-        } catch {
-          resolve();
+    if (isNativeAndroidApp()) {
+      if (prefs.voiceVolume > 0) {
+        const spokeNatively = await speakNativePayment({
+          amount: payload.amount,
+          provider: payload.provider || 'UPI',
+          payerName: payload.payerName || '',
+          language: prefs.language,
+          voiceRate: prefs.voiceRate,
+          voiceVolume: prefs.voiceVolume,
+          announcePayer: prefs.announcePayer,
+          announceMethod: prefs.announceMethod,
+          playChime: prefs.chimeStyle !== 'none',
+        });
+        if (!spokeNatively) {
+          await this.playChime(prefs.chimeStyle, prefs.voiceVolume, payload.method);
         }
-      });
+      }
     } else {
-      await new Promise((r) => window.setTimeout(r, 1200));
+      await this.playChime(prefs.chimeStyle, prefs.voiceVolume, payload.method);
+
+      if (!this.speaking) {
+        return;
+      }
+
+      if (this.isSpeechSupported() && prefs.voiceVolume > 0) {
+        await new Promise<void>((resolve) => {
+          try {
+            window.speechSynthesis.cancel();
+            const utterance = new SpeechSynthesisUtterance(phrase);
+            utterance.lang = prefs.language;
+            utterance.rate = Math.max(0.6, Math.min(1.5, prefs.voiceRate));
+            utterance.volume = Math.max(0, Math.min(1, prefs.voiceVolume));
+            utterance.pitch = 1.02;
+
+            const voice = this.pickVoice(prefs.language, prefs.voiceURI);
+            if (voice) {
+              utterance.voice = voice;
+            }
+
+            let settled = false;
+            const finish = () => {
+              if (!settled) {
+                settled = true;
+                resolve();
+              }
+            };
+
+            utterance.onend = finish;
+            utterance.onerror = finish;
+            // Safety guard in case browser pauses synthesis in background tab
+            window.setTimeout(finish, 9000);
+
+            window.speechSynthesis.speak(utterance);
+          } catch {
+            resolve();
+          }
+        });
+      } else {
+        await new Promise((r) => window.setTimeout(r, 1200));
+      }
     }
 
     if (this.queue.length > 0) {
