@@ -465,10 +465,8 @@ public class PaymentAlertPlugin extends Plugin {
         );
 
         boolean prepaidEnforced = Boolean.TRUE.equals(call.getBoolean("prepaidEnforced", false));
-        Double validObj = call.getDouble("validUntilMs", 0.0d);
-        long validUntilMs = validObj != null ? Math.max(0L, validObj.longValue()) : 0L;
-        Float minAmtObj = call.getFloat("minAlertAmount", 0f);
-        float minAlertAmount = minAmtObj != null ? Math.max(0f, minAmtObj) : 0f;
+        long validUntilMs = Math.max(0L, readLongOption(call, "validUntilMs", 0L));
+        float minAlertAmount = Math.max(0f, readFloatOption(call, "minAlertAmount", 0f));
 
         String prevMerchantId = prefs.getString(CounterSpeakerForegroundService.KEY_COUNTER_MERCHANT_ID, "");
         if (!merchantId.trim().equals(prevMerchantId)) {
@@ -487,12 +485,12 @@ public class PaymentAlertPlugin extends Plugin {
             if (lang != null) editor.putString(PaymentNotificationListenerService.KEY_LANGUAGE, lang);
         }
         if (call.hasOption("voiceRate")) {
-            Float rate = call.getFloat("voiceRate", 1.0f);
-            if (rate != null) editor.putFloat(PaymentNotificationListenerService.KEY_VOICE_RATE, rate);
+            float rate = readFloatOption(call, "voiceRate", 1.0f);
+            editor.putFloat(PaymentNotificationListenerService.KEY_VOICE_RATE, rate);
         }
         if (call.hasOption("voiceVolume")) {
-            Float vol = call.getFloat("voiceVolume", 1.0f);
-            if (vol != null) editor.putFloat(PaymentNotificationListenerService.KEY_VOICE_VOLUME, vol);
+            float vol = readFloatOption(call, "voiceVolume", 1.0f);
+            editor.putFloat(PaymentNotificationListenerService.KEY_VOICE_VOLUME, vol);
         }
         if (call.hasOption("announcePayer")) {
             editor.putBoolean(
@@ -961,16 +959,16 @@ public class PaymentAlertPlugin extends Plugin {
             if (lang != null) editor.putString(PaymentNotificationListenerService.KEY_LANGUAGE, lang);
         }
         if (call.hasOption("voiceRate")) {
-            Float rate = call.getFloat("voiceRate", 1.0f);
-            if (rate != null) editor.putFloat(PaymentNotificationListenerService.KEY_VOICE_RATE, rate);
+            float rate = readFloatOption(call, "voiceRate", 1.0f);
+            editor.putFloat(PaymentNotificationListenerService.KEY_VOICE_RATE, rate);
         }
         if (call.hasOption("voiceVolume")) {
-            Float vol = call.getFloat("voiceVolume", 1.0f);
-            if (vol != null) editor.putFloat(PaymentNotificationListenerService.KEY_VOICE_VOLUME, vol);
+            float vol = readFloatOption(call, "voiceVolume", 1.0f);
+            editor.putFloat(PaymentNotificationListenerService.KEY_VOICE_VOLUME, vol);
         }
         if (call.hasOption("minAlertAmount")) {
-            Float min = call.getFloat("minAlertAmount", 1.0f);
-            if (min != null) editor.putFloat(PaymentNotificationListenerService.KEY_MIN_AMOUNT, min);
+            float min = readFloatOption(call, "minAlertAmount", 1.0f);
+            editor.putFloat(PaymentNotificationListenerService.KEY_MIN_AMOUNT, min);
         }
         if (call.hasOption("announcePayer")) {
             editor.putBoolean(PaymentNotificationListenerService.KEY_ANNOUNCE_PAYER, Boolean.TRUE.equals(call.getBoolean("announcePayer")));
@@ -988,8 +986,7 @@ public class PaymentAlertPlugin extends Plugin {
             editor.putBoolean(PaymentNotificationListenerService.KEY_PREPAID_ENFORCED, Boolean.TRUE.equals(call.getBoolean("prepaidEnforced")));
         }
         if (call.hasOption("validUntilMs")) {
-            Double validObj = call.getDouble("validUntilMs", 0.0d);
-            long validMs = validObj != null ? Math.max(0L, validObj.longValue()) : 0L;
+            long validMs = Math.max(0L, readLongOption(call, "validUntilMs", 0L));
             editor.putLong(PaymentNotificationListenerService.KEY_VALID_UNTIL_MS, validMs);
         }
         if (call.hasOption("simSlotFilter")) {
@@ -1006,6 +1003,19 @@ public class PaymentAlertPlugin extends Plugin {
         }
 
         editor.apply();
+        if (PaymentNotificationListenerService.isValidityActiveLocally(prefs)) {
+            String prevReader = PaymentNotificationListenerService.getLastReaderEvent(getContext());
+            if (prevReader != null && prevReader.startsWith("paused_")) {
+                PaymentNotificationListenerService.recordLastReaderEvent(
+                    getContext(),
+                    PaymentNotificationListenerService.isListenerConnected() ? "connected" : "waiting"
+                );
+            }
+            String prevSms = SmsPaymentBroadcastReceiver.getLastSmsEvent(getContext());
+            if (prevSms != null && prevSms.startsWith("paused_")) {
+                SmsPaymentBroadcastReceiver.recordLastSmsEvent(getContext(), "waiting");
+            }
+        }
         call.resolve();
     }
 
@@ -1159,19 +1169,20 @@ public class PaymentAlertPlugin extends Plugin {
             Context.MODE_PRIVATE
         );
 
-        Double amountObj = call.getDouble("amount", 0.0d);
-        double amount = amountObj != null ? amountObj : 0.0d;
+        double amount = readDoubleOption(call, "amount", 0.0d);
         String provider = call.getString("provider", "UPI");
         String payerName = call.getString("payerName", "");
         String language = call.getString(
             "language",
             prefs.getString(PaymentNotificationListenerService.KEY_LANGUAGE, "en-IN")
         );
-        Float rateObj = call.getFloat(
+        float rate = readFloatOption(
+            call,
             "voiceRate",
             prefs.getFloat(PaymentNotificationListenerService.KEY_VOICE_RATE, 1.0f)
         );
-        Float volObj = call.getFloat(
+        float volume = readFloatOption(
+            call,
             "voiceVolume",
             prefs.getFloat(PaymentNotificationListenerService.KEY_VOICE_VOLUME, 1.0f)
         );
@@ -1201,8 +1212,6 @@ public class PaymentAlertPlugin extends Plugin {
             "in_app_" + System.currentTimeMillis()
         );
 
-        float rate = rateObj != null ? rateObj : 1.0f;
-        float volume = volObj != null ? volObj : 1.0f;
         Handler mainHandler = new Handler(Looper.getMainLooper());
 
         if (testTts != null) {
@@ -1447,6 +1456,65 @@ public class PaymentAlertPlugin extends Plugin {
             }
         }
         call.resolve();
+    }
+
+    /**
+     * Capacitor's PluginCall.getDouble() only handles Double/Float/Integer and silently drops Long
+     * (such as 13-digit epoch millisecond timestamps like validUntilMs). Read directly from JSONObject
+     * so every JSON numeric representation (Long, Integer, Double, Float, or numeric String) works.
+     */
+    private static long readLongOption(PluginCall call, String key, long defaultValue) {
+        if (call == null || call.getData() == null || !call.getData().has(key) || call.getData().isNull(key)) {
+            return defaultValue;
+        }
+        Object raw = call.getData().opt(key);
+        if (raw instanceof Number) {
+            double d = ((Number) raw).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d)) return defaultValue;
+            return ((Number) raw).longValue();
+        }
+        if (raw instanceof String) {
+            String trimmed = ((String) raw).trim();
+            if (trimmed.isEmpty()) return defaultValue;
+            try {
+                return Long.parseLong(trimmed);
+            } catch (NumberFormatException ignored) {
+                try {
+                    double d = Double.parseDouble(trimmed);
+                    return (Double.isNaN(d) || Double.isInfinite(d)) ? defaultValue : (long) d;
+                } catch (NumberFormatException ignoredAgain) {
+                    return defaultValue;
+                }
+            }
+        }
+        return defaultValue;
+    }
+
+    private static double readDoubleOption(PluginCall call, String key, double defaultValue) {
+        if (call == null || call.getData() == null || !call.getData().has(key) || call.getData().isNull(key)) {
+            return defaultValue;
+        }
+        Object raw = call.getData().opt(key);
+        if (raw instanceof Number) {
+            double d = ((Number) raw).doubleValue();
+            return (Double.isNaN(d) || Double.isInfinite(d)) ? defaultValue : d;
+        }
+        if (raw instanceof String) {
+            String trimmed = ((String) raw).trim();
+            if (trimmed.isEmpty()) return defaultValue;
+            try {
+                double d = Double.parseDouble(trimmed);
+                return (Double.isNaN(d) || Double.isInfinite(d)) ? defaultValue : d;
+            } catch (NumberFormatException ignored) {
+                return defaultValue;
+            }
+        }
+        return defaultValue;
+    }
+
+    private static float readFloatOption(PluginCall call, String key, float defaultValue) {
+        double d = readDoubleOption(call, key, defaultValue);
+        return (float) d;
     }
 
     private boolean isNotificationListenerEnabled(Context context) {

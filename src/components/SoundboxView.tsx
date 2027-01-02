@@ -11,9 +11,7 @@ import {
   Copy,
   Check,
   Download,
-  ClipboardPaste,
   ShieldCheck,
-  Share2,
   BellRing,
   Settings,
   CalendarClock,
@@ -38,7 +36,6 @@ import {
   type VoiceLanguageCode,
 } from '../types';
 import {
-  SAMPLE_UPI_SMS_MESSAGES,
   toCreatePaymentInput,
   verifyReceivedSms,
 } from '../lib/upiSmsParser';
@@ -195,8 +192,6 @@ export function SoundboxView({
   const [confirmUnlink, setConfirmUnlink] = useState<boolean>(false);
   const [unlinking, setUnlinking] = useState<boolean>(false);
 
-  const [smsText, setSmsText] = useState<string>('');
-  const [submitting, setSubmitting] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -249,12 +244,6 @@ export function SoundboxView({
     };
   }, [upiUri]);
 
-  // Live verification preview of typed/pasted SMS
-  const verification = useMemo(
-    () => (smsText.trim() ? verifyReceivedSms(smsText, existingRefs) : null),
-    [smsText, existingRefs]
-  );
-
   // Handle SMS shared from Android Messages via PWA Share Target (owner phone only)
   useEffect(() => {
     if (!incomingSharedSms) return;
@@ -262,27 +251,23 @@ export function SoundboxView({
       onClearSharedSms();
       return;
     }
-    setSmsText(incomingSharedSms);
     const result = verifyReceivedSms(incomingSharedSms, existingRefs);
     onClearSharedSms();
 
     if (result.status === 'verified') {
       void (async () => {
-        setSubmitting(true);
         try {
           await onRecordPayment(toCreatePaymentInput(result.payment));
-          setSmsText('');
           setStatusMessage({
             type: 'success',
             text: `Verified shared SMS (${formatMoney(result.payment.amount, 'INR')}) and played voice alert.`,
           });
+          window.setTimeout(() => setStatusMessage(null), 4000);
         } catch (err) {
           setStatusMessage({
             type: 'error',
             text: err instanceof Error ? err.message : 'Unable to save verified SMS.',
           });
-        } finally {
-          setSubmitting(false);
         }
       })();
     } else {
@@ -309,59 +294,6 @@ export function SoundboxView({
 
   const latestPayment = payments[0] || null;
   const displayedAlert = voiceState.currentAlert || latestPayment;
-
-  const verifyAndPlaySms = async (rawSms: string) => {
-    setStatusMessage(null);
-    const result = verifyReceivedSms(rawSms, existingRefs);
-    if (result.status === 'rejected') {
-      setStatusMessage({ type: 'error', text: result.reason });
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      await onRecordPayment(toCreatePaymentInput(result.payment));
-      setSmsText('');
-      setStatusMessage({
-        type: 'success',
-        text: `Verified ${formatMoney(result.payment.amount, 'INR')} UPI credit — voice alert played.`,
-      });
-      window.setTimeout(() => setStatusMessage(null), 4000);
-    } catch (err) {
-      setStatusMessage({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to record verified payment.',
-      });
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handlePasteFromClipboard = async () => {
-    setStatusMessage(null);
-    try {
-      const clip = await navigator.clipboard.readText();
-      if (!clip || !clip.trim()) {
-        setStatusMessage({
-          type: 'error',
-          text: 'Clipboard is empty. Copy a bank UPI credit SMS first, then tap again.',
-        });
-        return;
-      }
-      setSmsText(clip);
-      await verifyAndPlaySms(clip);
-    } catch {
-      setStatusMessage({
-        type: 'error',
-        text: 'Tap inside the SMS box below and paste the received bank SMS manually.',
-      });
-    }
-  };
-
-  const handleSubmitSms = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await verifyAndPlaySms(smsText);
-  };
 
   const handleCopyUpi = async () => {
     if (!profile.upiId) return;
@@ -999,6 +931,16 @@ export function SoundboxView({
                       Media volume is 0% — press Volume Up on your phone to hear voice alerts.
                     </p>
                   )}
+                  {nativeStatus.validityBlockReason === 'paused_validity_expired' && (
+                    <p className="font-semibold text-amber-900">
+                      Alerts are paused because this account&apos;s validity is expired or 0 days — renew/extend validity in the Owner Console (or recharge) to resume SMS announcements.
+                    </p>
+                  )}
+                  {nativeStatus.validityBlockReason === 'paused_speaker_muted' && (
+                    <p className="font-semibold text-amber-900">
+                      Alerts are paused because the speaker is muted — turn the speaker On at the top of this screen.
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
@@ -1120,144 +1062,28 @@ export function SoundboxView({
             ) : (
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
                 <span className="font-semibold text-slate-900">Ready for Android APK:</span>{' '}
-                Automatic background listening for UPI apps (GPay, PhonePe, Paytm, BHIM) and official bank SMS senders activates automatically when installed via the Capacitor Android APK build. Use the manual verifier below to test right now.
+                Automatic background listening for UPI apps (GPay, PhonePe, Paytm, BHIM) and official bank SMS senders activates automatically when installed via the Capacitor Android APK build.
               </div>
             )}
           </section>
 
-          {/* Verify Received SMS & Play Voice Alert */}
-          <section
-            aria-label="Verify received SMS and play voice alert"
-            className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2 className="text-base font-bold text-slate-900">
-                  Verify Received SMS &amp; Play Alert
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Checks bank credit SMS, blocks debit/OTP/duplicate UTRs, and speaks the amount
-                </p>
-              </div>
-              <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
-            </div>
-
-            {/* 1-Tap Clipboard Verify CTA (Thumb-friendly Android primary action) */}
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => void handlePasteFromClipboard()}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 active:scale-[0.99] disabled:opacity-60 transition-all cursor-pointer min-h-[48px]"
+          {statusMessage && (
+            <div
+              role="status"
+              className={`px-4 py-3 rounded-xl border text-xs font-medium flex items-center gap-2 ${
+                statusMessage.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-red-50 border-red-200 text-red-900'
+              }`}
             >
-              <ClipboardPaste className="w-4 h-4 shrink-0" />
-              <span>{submitting ? 'Verifying SMS...' : '1-Tap Paste Copied SMS & Play Alert'}</span>
-            </button>
-
-            <form onSubmit={handleSubmitSms} className="space-y-3">
-              <div>
-                <label htmlFor="verify-sms-input" className="block text-xs font-medium text-slate-600 mb-1.5">
-                  Or paste / test a received bank SMS here
-                </label>
-                <textarea
-                  id="verify-sms-input"
-                  rows={2}
-                  value={smsText}
-                  onChange={(e) => {
-                    setSmsText(e.target.value);
-                    setStatusMessage(null);
-                  }}
-                  placeholder='e.g. "Rs.340.00 credited to A/c XX4821 by UPI from ANANYA Ref 436512894501"'
-                  className="w-full px-3.5 py-2.5 text-sm text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-emerald-600"
-                />
-              </div>
-
-              {/* Live verification feedback */}
-              {verification && (
-                <div
-                  className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-start gap-2 ${
-                    verification.status === 'verified'
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
-                      : 'bg-red-50 border-red-200 text-red-900'
-                  }`}
-                >
-                  {verification.status === 'verified' ? (
-                    <>
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                      <div>
-                        <p className="font-semibold">
-                          {verification.confidenceLabel} ·{' '}
-                          <span className="font-mono tabular-nums">
-                            {formatMoney(verification.payment.amount, 'INR')}
-                          </span>
-                        </p>
-                        <p className="text-emerald-800 mt-0.5">
-                          {verification.payment.provider}
-                          {verification.payment.payerName
-                            ? ` · From ${verification.payment.payerName}`
-                            : ''}
-                        </p>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                      <p className="font-medium">{verification.reason}</p>
-                    </>
-                  )}
-                </div>
+              {statusMessage.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
               )}
-
-              <div className="flex flex-wrap items-center justify-between gap-2.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {SAMPLE_UPI_SMS_MESSAGES.map((sample) => (
-                    <button
-                      key={sample.label}
-                      type="button"
-                      onClick={() => {
-                        setSmsText(sample.text);
-                        setStatusMessage(null);
-                      }}
-                      className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer min-h-[36px]"
-                    >
-                      {sample.label}
-                    </button>
-                  ))}
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={submitting || verification?.status !== 'verified'}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-xl hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer min-h-[42px]"
-                >
-                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>Verify &amp; Play Alert</span>
-                </button>
-              </div>
-            </form>
-
-            {statusMessage && (
-              <p
-                role="status"
-                className={`text-xs font-medium flex items-center gap-1.5 ${
-                  statusMessage.type === 'success' ? 'text-emerald-700' : 'text-red-700'
-                }`}
-              >
-                {statusMessage.type === 'success' ? (
-                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span>{statusMessage.text}</span>
-              </p>
-            )}
-
-            <div className="pt-3 border-t border-slate-100 flex items-start gap-2 text-xs text-slate-500 leading-relaxed">
-              <Share2 className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
-              <span>
-                <strong>Android tip:</strong> You can also long-press any bank SMS in Messages and tap <strong>Share → BiAp Sound</strong> to verify and play the voice alert immediately.
-              </span>
+              <span>{statusMessage.text}</span>
             </div>
-          </section>
+          )}
             </>
           )}
         </div>
@@ -1358,7 +1184,7 @@ export function SoundboxView({
             <p className="text-xs text-slate-500 max-w-sm mx-auto">
               {isCounterDevice
                 ? 'Verified UPI credits received on the shop owner’s phone will appear and announce here automatically.'
-                : 'Tap one of the sample bank SMS buttons above or paste a received UPI credit SMS to test your voice alert.'}
+                : 'Incoming UPI credits and official bank SMS alerts detected on your phone will appear and announce here automatically.'}
             </p>
           </div>
         ) : (

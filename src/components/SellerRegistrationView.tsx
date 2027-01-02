@@ -7,7 +7,6 @@ import {
   LogOut,
   CheckCircle2,
   AlertCircle,
-  ClipboardPaste,
   ShieldCheck,
   Settings,
   ExternalLink,
@@ -23,7 +22,6 @@ import {
 } from '../types';
 import { voiceEngine } from '../lib/voiceEngine';
 import { checkUpiIdAvailability } from '../lib/merchantService';
-import { matchesAccountLast4, verifyReceivedSms } from '../lib/upiSmsParser';
 import {
   addNativePaymentListener,
   drainPendingNativePayments,
@@ -93,7 +91,6 @@ export function SellerRegistrationView({
   const [qrPreviewUrl, setQrPreviewUrl] = useState<string>('');
   const [verifyQrUrl, setVerifyQrUrl] = useState<string>('');
 
-  const [smsText, setSmsText] = useState<string>('');
   const [verifiedInfo, setVerifiedInfo] = useState<{
     provider: string;
     referenceId: string;
@@ -340,26 +337,6 @@ export function SellerRegistrationView({
     finalizeRegistration,
   ]);
 
-  const smsVerification = useMemo(() => {
-    if (!smsText.trim()) return null;
-    const result = verifyReceivedSms(smsText, new Set());
-    if (result.status === 'rejected') return result;
-    if (Math.abs(result.payment.amount - 1) > 0.01) {
-      return {
-        status: 'rejected' as const,
-        reason: `This SMS is for ₹${result.payment.amount}, not the ₹1 verification payment.`,
-      };
-    }
-    const acctCheck = matchesAccountLast4(smsText, cleanAccountLast4);
-    if (!acctCheck.ok) {
-      return {
-        status: 'rejected' as const,
-        reason: `Account mismatch — SMS is for A/c ••${acctCheck.foundSuffix}, not ••${cleanAccountLast4}.`,
-      };
-    }
-    return result;
-  }, [smsText, cleanAccountLast4]);
-
   const handlePickSimNumber = async () => {
     setError(null);
     setSimPickedNote(null);
@@ -456,7 +433,6 @@ export function SellerRegistrationView({
     }
 
     voiceEngine.unlockAudio();
-    setSmsText('');
     setVerifiedInfo(null);
     setStep('verify');
   };
@@ -477,48 +453,6 @@ export function SellerRegistrationView({
       setError(err instanceof Error ? err.message : 'Unable to link counter phone.');
     } finally {
       setLinkingCounter(false);
-    }
-  };
-
-  const verifyManualSms = async (raw: string) => {
-    setError(null);
-    const result = verifyReceivedSms(raw, new Set());
-    if (result.status === 'rejected') {
-      setError(result.reason);
-      return;
-    }
-    if (Math.abs(result.payment.amount - 1) > 0.01) {
-      setError(`Expected a ₹1 credit SMS, but this message shows ₹${result.payment.amount}.`);
-      return;
-    }
-    const acctCheck = matchesAccountLast4(raw, cleanAccountLast4);
-    if (!acctCheck.ok) {
-      setError(
-        `Account mismatch — this SMS is for A/c ••${acctCheck.foundSuffix}, not your entered account ••${cleanAccountLast4}.`
-      );
-      return;
-    }
-
-    await finalizeRegistration(
-      result.payment.provider,
-      result.payment.referenceId || `VER${verifyCode}`,
-      'Verified from ₹1 bank credit SMS',
-      false
-    );
-  };
-
-  const handlePasteSms = async () => {
-    setError(null);
-    try {
-      const clip = await navigator.clipboard.readText();
-      if (!clip || !clip.trim()) {
-        setError('Clipboard is empty. Copy the ₹1 credit SMS first, then tap again.');
-        return;
-      }
-      setSmsText(clip);
-      await verifyManualSms(clip);
-    } catch {
-      setError('Paste the ₹1 credit SMS into the text box below and tap Verify ₹1 SMS.');
     }
   };
 
@@ -1094,7 +1028,7 @@ export function SellerRegistrationView({
                     ) : (
                       <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
                         <p className="text-xs font-medium text-slate-700 leading-relaxed">
-                          You can also turn on <strong>Notification Access</strong> for UPI apps (GPay, PhonePe, Paytm), or paste the ₹1 credit SMS below.
+                          You can also turn on <strong>Notification Access</strong> for UPI apps (GPay, PhonePe, Paytm) so BiAp Sound auto-detects the ₹1 payment securely.
                         </p>
                         <button
                           type="button"
@@ -1108,80 +1042,8 @@ export function SellerRegistrationView({
                     )}
                   </div>
                 ) : (
-                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
-                    Scan the ₹1 QR code from any UPI app. After ₹1 is credited to your bank account, paste the received bank credit SMS below to finish verification.
-                  </div>
-                )}
-
-                {!verifiedInfo && (
-                  <div className="space-y-3 pt-2 border-t border-slate-100">
-                    <p className="text-xs font-semibold text-slate-700">
-                      Verify with received ₹1 bank credit SMS
-                    </p>
-
-                    <button
-                      type="button"
-                      disabled={submitting}
-                      onClick={() => void handlePasteSms()}
-                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer min-h-[48px]"
-                    >
-                      <ClipboardPaste className="w-4 h-4 shrink-0" />
-                      <span>{submitting ? 'Verifying...' : '1-Tap Paste ₹1 Credit SMS'}</span>
-                    </button>
-
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void verifyManualSms(smsText);
-                      }}
-                      className="space-y-2.5"
-                    >
-                      <label htmlFor="verify-1rs-sms" className="sr-only">
-                        Paste ₹1 bank credit SMS
-                      </label>
-                      <textarea
-                        id="verify-1rs-sms"
-                        rows={2}
-                        value={smsText}
-                        onChange={(e) => {
-                          setSmsText(e.target.value);
-                          setError(null);
-                        }}
-                        placeholder='Paste the ₹1 credit SMS, e.g. "Rs.1.00 credited to A/c XX4821 by UPI Ref 436512894501"'
-                        className="w-full px-3.5 py-2.5 text-sm text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-emerald-600"
-                      />
-
-                      {smsVerification && (
-                        <p
-                          className={`text-xs font-medium flex items-center gap-1.5 ${
-                            smsVerification.status === 'verified'
-                              ? 'text-emerald-700'
-                              : 'text-red-700'
-                          }`}
-                        >
-                          {smsVerification.status === 'verified' ? (
-                            <>
-                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                              <span>Valid ₹1.00 credit SMS detected — ready to confirm</span>
-                            </>
-                          ) : (
-                            <>
-                              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                              <span>{smsVerification.reason}</span>
-                            </>
-                          )}
-                        </p>
-                      )}
-
-                      <button
-                        type="submit"
-                        disabled={submitting || smsVerification?.status !== 'verified'}
-                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-xl hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer min-h-[44px]"
-                      >
-                        <CheckCircle2 className="w-4 h-4 shrink-0" />
-                        <span>Verify ₹1 SMS &amp; Complete Setup</span>
-                      </button>
-                    </form>
+                  <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed">
+                    <strong>Open BiAp Sound on your Android phone</strong> to complete live ₹1 verification. For security, manual SMS pasting is disabled—only a real bank credit SMS or UPI notification detected by the app can verify your UPI ID.
                   </div>
                 )}
 
