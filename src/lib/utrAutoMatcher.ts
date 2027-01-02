@@ -1,4 +1,4 @@
-import { DAY_MS, type PaymentRecord, type RechargeRequest } from '../types';
+import { DAY_MS, getPaymentTimeMs, type PaymentRecord, type RechargeRequest } from '../types';
 
 export interface AutoMatchedRecharge {
   request: RechargeRequest;
@@ -18,7 +18,7 @@ export function normalizeUtrForMatch(raw?: string | null): string {
 export function isEligibleUtrForAutoMatch(raw?: string | null): boolean {
   const normalized = normalizeUtrForMatch(raw);
   if (normalized.length < MIN_UTR_LENGTH) return false;
-  if (normalized.startsWith('AUTO')) return false;
+  if (normalized.startsWith('AUTO') || normalized.startsWith('SMS')) return false;
   const digitCount = (normalized.match(/\d/g) || []).length;
   return digitCount >= MIN_UTR_DIGITS;
 }
@@ -68,7 +68,7 @@ export function findAutoApprovableRechargeMatches(
     if (consumedUtrs.has(utr)) continue;
 
     // Treat null createdAt (just-written optimistic local snapshot) as current time
-    const paymentMs = payment.createdAt ? payment.createdAt.toMillis() : nowMs;
+    const paymentMs = getPaymentTimeMs(payment, nowMs);
     if (paymentMs < windowStartMs || paymentMs > windowEndMs) continue;
 
     const existing = freshPaymentsByUtr.get(utr);

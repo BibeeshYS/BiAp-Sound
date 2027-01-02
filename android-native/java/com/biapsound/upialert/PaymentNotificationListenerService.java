@@ -21,15 +21,21 @@ import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.Voice;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 
 import java.text.DecimalFormat;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Background Android NotificationListenerService for BiAp Sound.
@@ -56,6 +62,21 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     public static final String KEY_LAST_SMS_EVENT = "lastSmsEvent";
     public static final String KEY_LAST_READER_EVENT = "lastReaderEvent";
     public static final String KEY_LAST_TTS_EVENT = "lastTtsEvent";
+    public static final String KEY_SIM_SLOT_FILTER = "simSlotFilter";
+    public static final String KEY_ACCOUNT_LAST4 = "accountLast4";
+
+    private static final Pattern SIM_LABEL_PATTERN = Pattern.compile(
+        "\\bSIM\\s*[-_:]?\\s*([12])\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern EXPLICIT_ACCOUNT_SUFFIX_PATTERN = Pattern.compile(
+        "(?:\\ba/c(?:\\s*no\\.?)?|\\bacct(?:\\s*no\\.?)?|\\baccount(?:\\s*(?:no\\.?|number))?|\\bac(?:\\s*no\\.?)?)(?:\\s*(?:no\\.?|number|ending(?:\\s+(?:with|in))?))?[\\s:.\\-#x*•]*([0-9]{3,18})",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern MASKED_ACCOUNT_SUFFIX_PATTERN = Pattern.compile(
+        "(?:[x*•]{2,}|\\.{3})([0-9]{4})\\b",
+        Pattern.CASE_INSENSITIVE
+    );
 
     public static final String VALIDITY_CHANNEL_ID = "biapsound_validity_alerts";
     private static final int VALIDITY_NOTIFICATION_ID = 4109;
@@ -209,6 +230,207 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         return getValidityBlockReason(prefs) == null;
     }
 
+    public static String normalizeSimSlotFilter(String raw) {
+        if (raw == null) return "sim1";
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        if ("sim1".equals(lower) || "sim2".equals(lower)) {
+            return lower;
+        }
+        return "sim1";
+    }
+
+    public static int getActiveSimCount(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) {
+            return 0;
+        }
+        try {
+            SubscriptionManager sm = (SubscriptionManager) context.getApplicationContext()
+                .getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+            if (sm == null) return 0;
+            return Math.max(0, sm.getActiveSubscriptionInfoCount());
+        } catch (SecurityException ignored) {
+            return 0;
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    public static String normalizeAccountLast4(String raw) {
+        if (raw == null) return "";
+        String digits = raw.replaceAll("[^0-9]", "");
+        if (digits.length() > 4) {
+            digits = digits.substring(digits.length() - 4);
+        }
+        return digits.length() == 4 ? digits : "";
+    }
+
+    public static String detectSimSlotFromLabel(String rawLabel) {
+        if (rawLabel == null || rawLabel.trim().isEmpty()) return "";
+        Matcher matcher = SIM_LABEL_PATTERN.matcher(rawLabel);
+        if (matcher.find()) {
+            String num = matcher.group(1);
+            if ("1".equals(num)) return "sim1";
+            if ("2".equals(num)) return "sim2";
+        }
+        return "";
+    }
+
+    public static String detectSimSlotFromSubId(Context context, int subId) {
+        if (context == null || subId < 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) {
+            return "";
+        }
+        try {
+            SubscriptionManager sm = (SubscriptionManager) context.getApplicationContext()
+                .getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+            if (sm == null) return "";
+            SubscriptionInfo info = sm.getActiveSubscriptionInfo(subId);
+            if (info != null) {
+                int slotIdx = info.getSimSlotIndex();
+                if (slotIdx == 0) return "sim1";
+                if (slotIdx == 1) return "sim2";
+            }
+        } catch (SecurityException ignored) {
+            // READ_PHONE_STATE is intentionally not required; gracefully skip slot lookup
+        } catch (Exception ignored) {
+            // Ignore OEM telephony lookup failures
+        }
+        return "";
+    }
+
+    private static int readExtraAsInt(Intent intent, String key) {
+        if (intent == null || !intent.hasExtra(key)) return -1;
+        Bundle extras = intent.getExtras();
+        if (extras == null) return -1;
+        Object raw = extras.get(key);
+        if (raw instanceof Integer) return (Integer) raw;
+        if (raw instanceof Long) return ((Long) raw).intValue();
+        if (raw instanceof Short) return ((Short) raw).intValue();
+        if (raw instanceof String) {
+            try {
+                return Integer.parseInt(((String) raw).trim());
+            } catch (NumberFormatException ignored) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    public static String detectSimSlotFromIntent(Context context, Intent intent) {
+        if (intent == null) return "";
+        // 1. Prefer authoritative subscription ID lookup (works accurately on Android 10-16 dual-SIM)
+        String[] subKeys = new String[] {
+            "android.telephony.extra.SUBSCRIPTION_INDEX",
+            "subscription",
+            "sub_id",
+            "sim_sub_id"
+        };
+        for (String key : subKeys) {
+            int subId = readExtraAsInt(intent, key);
+            if (subId >= 0) {
+                String resolved = detectSimSlotFromSubId(context, subId);
+                if (!resolved.isEmpty()) return resolved;
+            }
+        }
+        // 2. Fall back to strictly 0-indexed OEM slot extras
+        String[] zeroBasedSlotKeys = new String[] {
+            "android.telephony.extra.SLOT_INDEX",
+            "slot",
+            "phone",
+            "com.android.phone.extra.slot",
+            "simId"
+        };
+        for (String key : zeroBasedSlotKeys) {
+            int slot = readExtraAsInt(intent, key);
+            if (slot == 0) return "sim1";
+            if (slot == 1) return "sim2";
+        }
+        // 3. Samsung / MediaTek "simnum" is typically 1-indexed (1 = SIM 1, 2 = SIM 2)
+        int simNum = readExtraAsInt(intent, "simnum");
+        if (simNum == 1) return "sim1";
+        if (simNum == 2) return "sim2";
+        return "";
+    }
+
+    /**
+     * Returns null when the SMS matches the configured last-4 digits (or contains no account digits),
+     * or returns the conflicting 4-digit suffix found in the SMS.
+     */
+    public static String findConflictingAccountLast4(String smsBody, String expectedLast4) {
+        String expected = normalizeAccountLast4(expectedLast4);
+        if (expected.isEmpty() || smsBody == null || smsBody.trim().isEmpty()) {
+            return null;
+        }
+        List<String> found = new ArrayList<>();
+        Matcher explicitMatcher = EXPLICIT_ACCOUNT_SUFFIX_PATTERN.matcher(smsBody);
+        while (explicitMatcher.find()) {
+            String digits = explicitMatcher.group(1);
+            if (digits != null && !digits.isEmpty()) {
+                found.add(digits);
+            }
+        }
+        if (found.isEmpty()) {
+            Matcher maskedMatcher = MASKED_ACCOUNT_SUFFIX_PATTERN.matcher(smsBody);
+            while (maskedMatcher.find()) {
+                String digits = maskedMatcher.group(1);
+                if (digits != null && !digits.isEmpty()) {
+                    found.add(digits);
+                }
+            }
+        }
+        if (found.isEmpty()) {
+            return null;
+        }
+        for (String raw : found) {
+            if (raw.endsWith(expected) || (raw.length() == 3 && expected.endsWith(raw))) {
+                return null;
+            }
+        }
+        String first = found.get(0);
+        return first.length() > 4 ? first.substring(first.length() - 4) : first;
+    }
+
+    /**
+     * Returns null if allowed by the seller's SIM slot and bank account last-4 filters,
+     * or a diagnostic reason string such as "ignored_sim:sim2" or "ignored_account:5678".
+     */
+    public static String matchesSimAndAccountFilter(
+        SharedPreferences prefs,
+        String detectedSimSlot,
+        String body,
+        String sourceType
+    ) {
+        return matchesSimAndAccountFilter(null, prefs, detectedSimSlot, body, sourceType);
+    }
+
+    public static String matchesSimAndAccountFilter(
+        Context context,
+        SharedPreferences prefs,
+        String detectedSimSlot,
+        String body,
+        String sourceType
+    ) {
+        if (prefs == null) return null;
+        int activeSimCount = context != null ? getActiveSimCount(context) : 0;
+        String simFilter = normalizeSimSlotFilter(prefs.getString(KEY_SIM_SLOT_FILTER, "sim1"));
+        // Single-SIM phones only have one active slot — never block incoming bank SMS on them
+        if (activeSimCount != 1
+            && detectedSimSlot != null
+            && !detectedSimSlot.isEmpty()
+            && !simFilter.equals(detectedSimSlot)) {
+            return "ignored_sim:" + detectedSimSlot;
+        }
+        if ("bank_sms".equals(sourceType)) {
+            String expectedLast4 = normalizeAccountLast4(prefs.getString(KEY_ACCOUNT_LAST4, ""));
+            if (!expectedLast4.isEmpty()) {
+                String conflicting = findConflictingAccountLast4(body, expectedLast4);
+                if (conflicting != null) {
+                    return "ignored_account:" + conflicting;
+                }
+            }
+        }
+        return null;
+    }
+
     public static boolean postValidityReminderNotification(Context context, String title, String message) {
         if (context == null) return false;
         if (Build.VERSION.SDK_INT >= 33) {
@@ -316,14 +538,17 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         CharSequence textCs = extras.getCharSequence(Notification.EXTRA_TEXT);
 
         String title = titleCs != null ? titleCs.toString().trim() : "";
-        String altSender = convTitleCs != null && convTitleCs.length() > 0
-            ? convTitleCs.toString().trim()
-            : (subTextCs != null ? subTextCs.toString().trim() : "");
+        String rawSubText = subTextCs != null ? subTextCs.toString().trim() : "";
+        String rawConvTitle = convTitleCs != null ? convTitleCs.toString().trim() : "";
+        String altSender = !rawConvTitle.isEmpty() ? rawConvTitle : rawSubText;
         String body = bigTextCs != null && bigTextCs.length() > 0
             ? bigTextCs.toString().trim()
             : (textCs != null ? textCs.toString().trim() : "");
 
-        // Google Messages & Samsung Messages place the latest SMS inside EXTRA_MESSAGES (MessagingStyle)
+        // Google Messages & Samsung Messages place the latest SMS inside EXTRA_MESSAGES (MessagingStyle).
+        // Dual-SIM phones often put "SIM 1"/"SIM 2" in EXTRA_SUB_TEXT and "Messages" in EXTRA_TITLE,
+        // so extract the latest message sender directly and prefer it over generic labels.
+        String msgStyleSender = "";
         Parcelable[] msgParcelables = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
         if (msgParcelables != null && msgParcelables.length > 0) {
             Parcelable latest = msgParcelables[msgParcelables.length - 1];
@@ -335,21 +560,13 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
                 }
                 CharSequence senderCs = msgBundle.getCharSequence("sender");
                 if (senderCs != null && senderCs.length() > 0) {
-                    if (title.isEmpty()) {
-                        title = senderCs.toString().trim();
-                    } else if (altSender.isEmpty()) {
-                        altSender = senderCs.toString().trim();
-                    }
+                    msgStyleSender = senderCs.toString().trim();
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     Parcelable personParcel = msgBundle.getParcelable("sender_person");
                     if (personParcel instanceof Person) {
                         CharSequence personName = ((Person) personParcel).getName();
                         if (personName != null && personName.length() > 0) {
-                            if (title.isEmpty()) {
-                                title = personName.toString().trim();
-                            } else if (altSender.isEmpty()) {
-                                altSender = personName.toString().trim();
-                            }
+                            msgStyleSender = personName.toString().trim();
                         }
                     }
                 }
@@ -369,6 +586,13 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             }
         }
 
+        if (!msgStyleSender.isEmpty()) {
+            if (altSender.isEmpty() || altSender.toUpperCase(Locale.ROOT).startsWith("SIM")) {
+                altSender = title;
+            }
+            title = msgStyleSender;
+        }
+
         PaymentNotificationParser.ParseOutcome outcome = PaymentNotificationParser.parseWithReason(
             packageName,
             title,
@@ -382,6 +606,16 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             if (!outcome.reason.startsWith("ignored_pkg:") && !"excluded_chat".equals(outcome.reason)) {
                 recordLastReaderEvent(appCtx, outcome.reason);
             }
+            return;
+        }
+
+        String detectedSimSlot = detectSimSlotFromLabel(rawSubText);
+        if (detectedSimSlot.isEmpty()) {
+            detectedSimSlot = detectSimSlotFromLabel(rawConvTitle);
+        }
+        String filterReason = matchesSimAndAccountFilter(appCtx, prefs, detectedSimSlot, body, parsed.sourceType);
+        if (filterReason != null) {
+            recordLastReaderEvent(appCtx, filterReason);
             return;
         }
 

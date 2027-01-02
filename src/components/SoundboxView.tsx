@@ -87,9 +87,19 @@ function describeNativeSmsEvent(raw?: string): string {
   if (!value || value === 'waiting') {
     return 'Waiting for next bank SMS (none received by app yet)';
   }
+  if (value === 'received_broadcast') {
+    return 'SMS received by app (checking bank sender & amount)';
+  }
   if (value.startsWith('matched:')) return `Matched payment ${value.slice(8)}`;
   if (value.startsWith('ignored_sender:')) {
     return `Skipped sender "${value.slice(15)}" (not a recognized bank header)`;
+  }
+  if (value.startsWith('ignored_sim:')) {
+    const slot = value.slice(12).toUpperCase().replace('SIM', 'SIM ');
+    return `Skipped SMS on ${slot} (different from selected SIM in Settings)`;
+  }
+  if (value.startsWith('ignored_account:')) {
+    return `Skipped SMS for A/c ••${value.slice(16)} (different from registered account digits)`;
   }
   if (value === 'no_credit_keyword') return 'Skipped last SMS (no credit/received word found)';
   if (value === 'no_amount_found') return 'Skipped last SMS (could not find rupee amount)';
@@ -128,6 +138,13 @@ function describeNativeReaderEvent(raw?: string): string {
   if (value.startsWith('utr_captured_')) return `Linked UTR for ₹${value.slice(13)}`;
   if (value.startsWith('below_min_amount:')) return `Skipped ₹${value.slice(17)} (below minimum)`;
   if (value.startsWith('ignored_sender:')) return `Skipped sender "${value.slice(15)}"`;
+  if (value.startsWith('ignored_sim:')) {
+    const slot = value.slice(12).toUpperCase().replace('SIM', 'SIM ');
+    return `Skipped (${slot} filtered out)`;
+  }
+  if (value.startsWith('ignored_account:')) {
+    return `Skipped (A/c ••${value.slice(16)} mismatch)`;
+  }
   if (value === 'no_credit_keyword') return 'Skipped (no credit word)';
   if (value === 'no_amount_found') return 'Skipped (no rupee amount)';
   if (value === 'blocked_debit') return 'Blocked (debit/failed/request)';
@@ -1053,6 +1070,22 @@ export function SoundboxView({
                           : ''}
                       </p>
                     )}
+                    {(nativeVoiceDiag.simSlotFilter || nativeVoiceDiag.accountLast4) && (
+                      <p className="text-[11px] opacity-85">
+                        Filter:{' '}
+                        {nativeVoiceDiag.activeSimCount === 1
+                          ? 'Single-SIM (accepts SIM)'
+                          : nativeVoiceDiag.simSlotFilter === 'sim2'
+                            ? 'SIM 2'
+                            : 'SIM 1'}
+                        {nativeVoiceDiag.accountLast4
+                          ? ` · A/c ••${nativeVoiceDiag.accountLast4}`
+                          : ''}
+                        {typeof nativeVoiceDiag.minAlertAmount === 'number'
+                          ? ` · Min ₹${nativeVoiceDiag.minAlertAmount}`
+                          : ''}
+                      </p>
+                    )}
                   </div>
                 )}
 
@@ -1241,7 +1274,14 @@ export function SoundboxView({
             </p>
 
             <div className="inline-block p-3.5 bg-white border border-slate-200 rounded-2xl">
-              {qrDataUrl ? (
+              {!profile.upiId.trim() ? (
+                <div className="w-52 h-52 bg-slate-50 rounded-xl flex flex-col items-center justify-center p-4 text-center space-y-1.5">
+                  <p className="text-xs font-semibold text-slate-800">No UPI ID linked</p>
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    Add and verify a UPI ID in Settings to show your payment QR code.
+                  </p>
+                </div>
+              ) : qrDataUrl ? (
                 <img
                   src={qrDataUrl}
                   alt={`UPI QR code for ${profile.shopName} (${profile.upiId})`}
@@ -1256,7 +1296,9 @@ export function SoundboxView({
             </div>
 
             <p className="font-semibold text-base text-slate-900 mt-4">{profile.shopName}</p>
-            <p className="font-mono text-xs text-slate-600 mt-0.5">{profile.upiId}</p>
+            <p className="font-mono text-xs text-slate-600 mt-0.5">
+              {profile.upiId.trim() || 'No UPI ID linked'}
+            </p>
             <p className="text-xs text-slate-400 mt-1.5">
               Google Pay · PhonePe · Paytm · BHIM · Any UPI App
             </p>

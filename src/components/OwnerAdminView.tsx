@@ -15,23 +15,36 @@ import {
   Plus,
   Ban,
   Smartphone,
+  Pencil,
+  Trash2,
+  UserPlus,
+  X,
 } from 'lucide-react';
 import {
   DEFAULT_PLAY_STORE_URL,
   VALIDATION,
+  VOICE_LANGUAGES,
   formatDateAndTime,
   formatValidityDate,
   getRemainingValidityDays,
+  getSellerAccountState,
   hasActiveValidity,
+  isOwnerEmail,
   type AppVersionConfig,
   type MerchantProfile,
   type RechargeRequest,
+  type SimSlotFilter,
   type SubscriptionConfig,
+  type SubscriptionStatus,
+  type VoiceLanguageCode,
 } from '../types';
 import {
   approveRechargeRequest,
+  ownerCreateSeller,
+  ownerDeleteSeller,
   ownerGrantSellerValidity,
   ownerRevokeSellerValidity,
+  ownerUpdateSeller,
   rejectRechargeRequest,
   saveAppVersionConfig,
   saveSubscriptionConfig,
@@ -66,6 +79,26 @@ export function OwnerAdminView({
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedUtrId, setCopiedUtrId] = useState<string | null>(null);
   const [customDaysBySeller, setCustomDaysBySeller] = useState<Record<string, string>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Add / Edit Seller modal state
+  const [sellerModalOpen, setSellerModalOpen] = useState(false);
+  const [editingSeller, setEditingSeller] = useState<MerchantProfile | null>(null);
+  const [formCustomId, setFormCustomId] = useState('');
+  const [formShopName, setFormShopName] = useState('');
+  const [formEmail, setFormEmail] = useState('');
+  const [formMobile, setFormMobile] = useState('');
+  const [formUpiId, setFormUpiId] = useState('');
+  const [formLanguage, setFormLanguage] = useState<VoiceLanguageCode>('en-IN');
+  const [formSimSlot, setFormSimSlot] = useState<SimSlotFilter>('sim1');
+  const [formAccountLast4, setFormAccountLast4] = useState('');
+  const [formAccountDeleted, setFormAccountDeleted] = useState(false);
+  const [formRegComplete, setFormRegComplete] = useState(true);
+  const [formSubStatus, setFormSubStatus] = useState<SubscriptionStatus>('active');
+  const [formValidityDays, setFormValidityDays] = useState('30');
+  const [formPlanLabel, setFormPlanLabel] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [savingSeller, setSavingSeller] = useState(false);
 
   // Config form state
   const [prepaidEnabled, setPrepaidEnabled] = useState(config.prepaidEnabled);
@@ -188,14 +221,24 @@ export function OwnerAdminView({
     const now = Date.now();
     let activeCount = 0;
     let expiredCount = 0;
+    let activeUpiCount = 0;
+    let activeNoUpiCount = 0;
+    let inactiveCount = 0;
     for (const m of merchants) {
       if (hasActiveValidity(m, now)) activeCount += 1;
       else expiredCount += 1;
+      const state = getSellerAccountState(m);
+      if (state === 'active-upi') activeUpiCount += 1;
+      else if (state === 'active-no-upi') activeNoUpiCount += 1;
+      else inactiveCount += 1;
     }
     return {
       total: merchants.length,
       activeCount,
       expiredCount,
+      activeUpiCount,
+      activeNoUpiCount,
+      inactiveCount,
       pendingCount: pendingRequests.length,
     };
   }, [merchants, pendingRequests.length]);
@@ -208,7 +251,8 @@ export function OwnerAdminView({
         m.shopName.toLowerCase().includes(q) ||
         m.sellerEmail.toLowerCase().includes(q) ||
         m.mobileNumber.toLowerCase().includes(q) ||
-        m.upiId.toLowerCase().includes(q)
+        m.upiId.toLowerCase().includes(q) ||
+        getSellerAccountState(m).includes(q)
     );
   }, [merchants, searchQuery]);
 
@@ -239,6 +283,119 @@ export function OwnerAdminView({
       flashNotice(`Expired validity for ${seller.shopName}. They will now see the Recharge prompt.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to revoke seller validity.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openAddSellerModal = () => {
+    setEditingSeller(null);
+    setFormCustomId('');
+    setFormShopName('');
+    setFormEmail('');
+    setFormMobile('');
+    setFormUpiId('');
+    setFormLanguage('en-IN');
+    setFormSimSlot('sim1');
+    setFormAccountLast4('');
+    setFormAccountDeleted(false);
+    setFormRegComplete(true);
+    setFormSubStatus('active');
+    setFormValidityDays(String(config.plan30Days || 30));
+    setFormPlanLabel(`${config.plan30Days || 30} Days Owner Added`);
+    setFormError(null);
+    setSellerModalOpen(true);
+  };
+
+  const openEditSellerModal = (seller: MerchantProfile) => {
+    setEditingSeller(seller);
+    setFormCustomId(seller.ownerId);
+    setFormShopName(seller.shopName);
+    setFormEmail(seller.sellerEmail || '');
+    setFormMobile(seller.mobileNumber || '');
+    setFormUpiId((seller.upiId || '').toLowerCase());
+    setFormLanguage(seller.language || 'en-IN');
+    setFormSimSlot(seller.simSlotFilter === 'sim2' ? 'sim2' : 'sim1');
+    setFormAccountLast4(seller.accountLast4 || '');
+    setFormAccountDeleted(Boolean(seller.accountDeleted));
+    setFormRegComplete(Boolean(seller.registrationComplete));
+    const isCurrentlyActive = hasActiveValidity(seller);
+    setFormSubStatus(
+      isCurrentlyActive
+        ? 'active'
+        : seller.subscriptionStatus === 'suspended'
+          ? 'suspended'
+          : 'inactive'
+    );
+    setFormValidityDays(isCurrentlyActive ? '' : String(config.plan30Days || 30));
+    setFormPlanLabel(seller.subscriptionPlanLabel || '');
+    setFormError(null);
+    setSellerModalOpen(true);
+  };
+
+  const closeSellerModal = () => {
+    if (savingSeller) return;
+    setSellerModalOpen(false);
+    setEditingSeller(null);
+    setFormError(null);
+  };
+
+  const handleSaveSeller = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    setSavingSeller(true);
+    try {
+      const trimmedDays = formValidityDays.trim();
+      const parsedDays: number | null =
+        formSubStatus !== 'active' || formAccountDeleted
+          ? 0
+          : trimmedDays === ''
+            ? editingSeller
+              ? null
+              : 30
+            : Math.round(Number(trimmedDays));
+
+      const payload = {
+        customId: editingSeller ? undefined : formCustomId.trim() || undefined,
+        shopName: formShopName,
+        sellerEmail: formEmail,
+        mobileNumber: formMobile,
+        upiId: formUpiId,
+        language: formLanguage,
+        simSlotFilter: formSimSlot,
+        accountLast4: formAccountLast4,
+        accountDeleted: editingSeller ? formAccountDeleted : false,
+        registrationComplete: formRegComplete,
+        subscriptionStatus: formSubStatus,
+        validityDays: parsedDays,
+        subscriptionPlanLabel: formPlanLabel,
+      };
+
+      if (editingSeller) {
+        await ownerUpdateSeller(editingSeller.ownerId, payload);
+        flashNotice(`Updated seller "${formShopName.trim()}".`);
+      } else {
+        const created = await ownerCreateSeller(payload);
+        flashNotice(`Added seller "${created.shopName}".`);
+      }
+      setSellerModalOpen(false);
+      setEditingSeller(null);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Unable to save seller.');
+    } finally {
+      setSavingSeller(false);
+    }
+  };
+
+  const handleDeleteSeller = async (seller: MerchantProfile) => {
+    setBusyId(seller.ownerId);
+    setActionError(null);
+    try {
+      await ownerDeleteSeller(seller.ownerId, seller.upiId);
+      setConfirmDeleteId(null);
+      flashNotice(`Removed seller "${seller.shopName}" and released their UPI ID.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to remove seller.');
     } finally {
       setBusyId(null);
     }
@@ -498,15 +655,39 @@ export function OwnerAdminView({
       {/* TAB 1: SELLERS & VALIDITY */}
       {activeTab === 'sellers' && (
         <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search seller by shop name, email, mobile, or UPI ID..."
-              className="w-full pl-10 pr-4 py-2.5 text-sm text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-emerald-600"
-            />
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search seller by shop name, email, mobile, or UPI ID..."
+                className="w-full pl-10 pr-4 py-2.5 text-sm text-slate-900 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={openAddSellerModal}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 transition-colors cursor-pointer shrink-0 min-h-[42px]"
+            >
+              <UserPlus className="w-4 h-4 shrink-0" />
+              <span>Add Seller</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-slate-600">
+            <span>
+              active-upi: <strong className="text-emerald-700">{metrics.activeUpiCount}</strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              active-no-upi: <strong className="text-amber-700">{metrics.activeNoUpiCount}</strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              inactive: <strong className="text-red-700">{metrics.inactiveCount}</strong>
+            </span>
           </div>
 
           {loadingData ? (
@@ -517,119 +698,198 @@ export function OwnerAdminView({
             <div className="divide-y divide-slate-100">
               {filteredMerchants.map((seller) => {
                 const active = hasActiveValidity(seller);
+                const accountState = getSellerAccountState(seller);
                 const daysLeft = getRemainingValidityDays(seller.subscriptionValidUntilMs);
                 const isBusy = busyId === seller.ownerId;
                 const customDays = customDaysBySeller[seller.ownerId] ?? '';
+                const isSelfOwner = isOwnerEmail(seller.sellerEmail);
+                const confirmingDelete = confirmDeleteId === seller.ownerId;
 
                 return (
                   <div
                     key={seller.ownerId}
-                    className="py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    className="py-4 space-y-3"
                   >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="text-sm font-semibold text-slate-900 truncate">
-                          {seller.shopName}
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-semibold text-slate-900 truncate">
+                            {seller.shopName}
+                          </p>
+                          {isSelfOwner && (
+                            <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-md">
+                              Owner
+                            </span>
+                          )}
+                          <span
+                            className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md ${
+                              accountState === 'active-upi'
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : accountState === 'active-no-upi'
+                                  ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                  : 'bg-red-50 text-red-800 border border-red-200'
+                            }`}
+                          >
+                            {accountState}
+                          </span>
+                          <span
+                            className={`text-xs font-semibold ${
+                              active ? 'text-emerald-700' : 'text-amber-700'
+                            }`}
+                          >
+                            {accountState === 'inactive'
+                              ? 'Removed by user'
+                              : active
+                                ? `${daysLeft}d left (till ${formatValidityDate(
+                                    seller.subscriptionValidUntilMs
+                                  )})${seller.subscriptionPlanLabel ? ` · ${seller.subscriptionPlanLabel}` : ''}`
+                                : seller.subscriptionStatus === 'suspended'
+                                  ? 'Suspended'
+                                  : 'Expired'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 break-all">
+                          {seller.sellerEmail || 'No email recorded'}
+                          {seller.mobileNumber ? ` · ${seller.mobileNumber}` : ''}
+                          {seller.upiId ? ` · ${seller.upiId}` : ' · No UPI set'}
+                          {` · ${seller.simSlotFilter === 'sim2' ? 'SIM 2' : 'SIM 1'}`}
+                          {seller.accountLast4 ? ` · A/c **${seller.accountLast4}` : ''}
+                          {!seller.registrationComplete && accountState !== 'inactive' ? ' · Unregistered' : ''}
                         </p>
-                        <span
-                          className={`text-xs font-semibold ${
-                            active ? 'text-emerald-700' : 'text-amber-700'
-                          }`}
-                        >
-                          {active
-                            ? `Active · ${daysLeft}d left (till ${formatValidityDate(
-                                seller.subscriptionValidUntilMs
-                              )})${seller.subscriptionPlanLabel ? ` · ${seller.subscriptionPlanLabel}` : ''}`
-                            : seller.subscriptionStatus === 'suspended'
-                              ? 'Suspended'
-                              : 'Inactive / Expired'}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-500 break-all">
-                        {seller.sellerEmail || 'No email recorded'}
-                        {seller.mobileNumber ? ` · ${seller.mobileNumber}` : ''}
-                        {seller.upiId ? ` · ${seller.upiId}` : ' · Unregistered UPI'}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() =>
-                          void handleGrantDays(
-                            seller,
-                            config.plan30Days,
-                            `${config.plan30Days} Days Prepaid (₹${config.plan30Price})`
-                          )
-                        }
-                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50 cursor-pointer min-h-[38px]"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>{config.plan30Days}d</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() =>
-                          void handleGrantDays(
-                            seller,
-                            config.plan90Days,
-                            `${config.plan90Days} Days Prepaid (₹${config.plan90Price})`
-                          )
-                        }
-                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer min-h-[38px]"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>{config.plan90Days}d</span>
-                      </button>
-
-                      <div className="inline-flex items-center gap-1">
-                        <input
-                          type="number"
-                          min={1}
-                          max={365}
-                          value={customDays}
-                          onChange={(e) =>
-                            setCustomDaysBySeller((prev) => ({
-                              ...prev,
-                              [seller.ownerId]: e.target.value,
-                            }))
-                          }
-                          placeholder="Days"
-                          aria-label={`Custom days for ${seller.shopName}`}
-                          className="w-16 px-2 py-1.5 text-xs font-mono text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600 min-h-[38px]"
-                        />
-                        <button
-                          type="button"
-                          disabled={isBusy || !customDays || Math.round(Number(customDays)) < 1}
-                          onClick={() => {
-                            const rawDays = Math.round(Number(customDays));
-                            if (Number.isFinite(rawDays) && rawDays >= 1) {
-                              const safeDays = Math.min(730, rawDays);
-                              void handleGrantDays(seller, safeDays, `${safeDays} Days Owner Grant`);
-                              setCustomDaysBySeller((prev) => ({ ...prev, [seller.ownerId]: '' }));
-                            }
-                          }}
-                          className="px-2.5 py-2 text-xs font-semibold text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-40 cursor-pointer min-h-[38px]"
-                        >
-                          Add
-                        </button>
                       </div>
 
-                      {active && (
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={() => void handleRevoke(seller)}
-                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 disabled:opacity-50 cursor-pointer min-h-[38px]"
+                          onClick={() =>
+                            void handleGrantDays(
+                              seller,
+                              config.plan30Days,
+                              `${config.plan30Days} Days Prepaid (₹${config.plan30Price})`
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50 cursor-pointer min-h-[38px]"
                         >
-                          <Ban className="w-3.5 h-3.5" />
-                          <span>Expire</span>
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>{config.plan30Days}d</span>
                         </button>
-                      )}
+
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void handleGrantDays(
+                              seller,
+                              config.plan90Days,
+                              `${config.plan90Days} Days Prepaid (₹${config.plan90Price})`
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer min-h-[38px]"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>{config.plan90Days}d</span>
+                        </button>
+
+                        <div className="inline-flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={1}
+                            max={365}
+                            value={customDays}
+                            onChange={(e) =>
+                              setCustomDaysBySeller((prev) => ({
+                                ...prev,
+                                [seller.ownerId]: e.target.value,
+                              }))
+                            }
+                            placeholder="Days"
+                            aria-label={`Custom days for ${seller.shopName}`}
+                            className="w-16 px-2 py-1.5 text-xs font-mono text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600 min-h-[38px]"
+                          />
+                          <button
+                            type="button"
+                            disabled={isBusy || !customDays || Math.round(Number(customDays)) < 1}
+                            onClick={() => {
+                              const rawDays = Math.round(Number(customDays));
+                              if (Number.isFinite(rawDays) && rawDays >= 1) {
+                                const safeDays = Math.min(730, rawDays);
+                                void handleGrantDays(seller, safeDays, `${safeDays} Days Owner Grant`);
+                                setCustomDaysBySeller((prev) => ({ ...prev, [seller.ownerId]: '' }));
+                              }
+                            }}
+                            className="px-2.5 py-2 text-xs font-semibold text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-40 cursor-pointer min-h-[38px]"
+                          >
+                            Add
+                          </button>
+                        </div>
+
+                        {active && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleRevoke(seller)}
+                            className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 disabled:opacity-50 cursor-pointer min-h-[38px]"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            <span>Expire</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => openEditSellerModal(seller)}
+                          aria-label={`Edit ${seller.shopName}`}
+                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer min-h-[38px]"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+
+                        {!isSelfOwner && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteId(confirmingDelete ? null : seller.ownerId)}
+                            aria-label={`Remove ${seller.shopName}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 disabled:opacity-50 cursor-pointer min-h-[38px]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Remove</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
+
+                    {confirmingDelete && !isSelfOwner && (
+                      <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="text-xs text-red-900">
+                          <p className="font-semibold">Remove {seller.shopName}?</p>
+                          <p className="text-red-700 mt-0.5">
+                            This deletes their shop profile, linked counter devices, and releases their UPI ID lock. Their Google login itself is unaffected.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleDeleteSeller(seller)}
+                            className="px-3 py-2 text-xs font-semibold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50 cursor-pointer min-h-[36px]"
+                          >
+                            {isBusy ? 'Removing...' : 'Confirm Remove'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer min-h-[36px]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1138,6 +1398,288 @@ export function OwnerAdminView({
             </div>
           </section>
         </form>
+      )}
+
+      {/* ADD / EDIT SELLER MODAL */}
+      {sellerModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="seller-modal-title"
+        >
+          <form
+            onSubmit={handleSaveSeller}
+            className="w-full max-w-xl max-h-[90vh] overflow-y-auto bg-white border border-slate-200 rounded-2xl shadow-xl p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 id="seller-modal-title" className="text-base font-bold text-slate-900">
+                  {editingSeller ? 'Edit Seller' : 'Add Seller'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {editingSeller
+                    ? 'Update shop details, UPI ID, SIM/account filters, and subscription status.'
+                    : 'Create a seller profile and reserve their UPI ID in BiAp Sound.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeSellerModal}
+                aria-label="Close modal"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {!editingSeller && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
+                Manually added sellers appear immediately in your console and reserve their UPI ID. Leave User ID blank to auto-generate one, or paste the seller&apos;s Firebase Auth UID to link directly to their Google login.
+              </div>
+            )}
+
+            {formError && (
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-900 flex items-center gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-red-700 shrink-0" />
+                <span>{formError}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {!editingSeller && (
+                <div className="sm:col-span-2">
+                  <label htmlFor="seller-custom-id" className="block text-xs font-semibold text-slate-700 mb-1">
+                    User ID / UID (optional)
+                  </label>
+                  <input
+                    id="seller-custom-id"
+                    type="text"
+                    maxLength={128}
+                    value={formCustomId}
+                    onChange={(e) => setFormCustomId(e.target.value)}
+                    placeholder="Auto-generated if left blank"
+                    className="w-full px-3 py-2 font-mono text-xs text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+              )}
+
+              <div className="sm:col-span-2">
+                <label htmlFor="seller-shop-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Shop Name <span className="text-red-600">*</span>
+                </label>
+                <input
+                  id="seller-shop-name"
+                  type="text"
+                  required
+                  maxLength={VALIDATION.SHOP_NAME_MAX}
+                  value={formShopName}
+                  onChange={(e) => setFormShopName(e.target.value)}
+                  placeholder="e.g. Sri Lakshmi Stores"
+                  className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="seller-email" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Seller Email
+                </label>
+                <input
+                  id="seller-email"
+                  type="email"
+                  maxLength={VALIDATION.SELLER_EMAIL_MAX}
+                  value={formEmail}
+                  onChange={(e) => setFormEmail(e.target.value)}
+                  placeholder="seller@gmail.com"
+                  className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="seller-mobile" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Mobile Number
+                </label>
+                <input
+                  id="seller-mobile"
+                  type="tel"
+                  maxLength={VALIDATION.MOBILE_MAX}
+                  value={formMobile}
+                  onChange={(e) => setFormMobile(e.target.value)}
+                  placeholder="e.g. 9876543210"
+                  className="w-full px-3 py-2 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label htmlFor="seller-upi" className="block text-xs font-semibold text-slate-700 mb-1">
+                  UPI ID
+                </label>
+                <input
+                  id="seller-upi"
+                  type="text"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  maxLength={VALIDATION.UPI_ID_MAX}
+                  value={formUpiId}
+                  onChange={(e) => setFormUpiId(e.target.value.toLowerCase())}
+                  placeholder="e.g. shopname@okaxis"
+                  className="w-full px-3 py-2 font-mono text-sm lowercase text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="seller-language" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Announcement Language
+                </label>
+                <select
+                  id="seller-language"
+                  value={formLanguage}
+                  onChange={(e) => setFormLanguage(e.target.value as VoiceLanguageCode)}
+                  className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                >
+                  {VOICE_LANGUAGES.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.label} ({lang.nativeLabel})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="seller-sim-slot" className="block text-xs font-semibold text-slate-700 mb-1">
+                  SIM Slot Filter
+                </label>
+                <select
+                  id="seller-sim-slot"
+                  value={formSimSlot}
+                  onChange={(e) => setFormSimSlot(e.target.value as SimSlotFilter)}
+                  className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                >
+                  <option value="sim1">SIM 1</option>
+                  <option value="sim2">SIM 2</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="seller-account-last4" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Bank A/c Last 4 Digits (optional)
+                </label>
+                <input
+                  id="seller-account-last4"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={formAccountLast4}
+                  onChange={(e) => setFormAccountLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  placeholder="e.g. 4321"
+                  className="w-full px-3 py-2 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="seller-sub-status" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Subscription Status
+                </label>
+                <select
+                  id="seller-sub-status"
+                  value={formSubStatus}
+                  onChange={(e) => setFormSubStatus(e.target.value as SubscriptionStatus)}
+                  className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                >
+                  <option value="active">Active</option>
+                  <option value="inactive">Inactive / Expired</option>
+                  <option value="suspended">Suspended</option>
+                </select>
+              </div>
+
+              {formSubStatus === 'active' && (
+                <div>
+                  <label htmlFor="seller-validity-days" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Validity Days (from today)
+                  </label>
+                  <input
+                    id="seller-validity-days"
+                    type="number"
+                    min={1}
+                    max={730}
+                    value={formValidityDays}
+                    onChange={(e) => setFormValidityDays(e.target.value)}
+                    placeholder={
+                      editingSeller && hasActiveValidity(editingSeller)
+                        ? `Keep (${getRemainingValidityDays(editingSeller.subscriptionValidUntilMs)}d left)`
+                        : '30'
+                    }
+                    className="w-full px-3 py-2 font-mono text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+              )}
+
+              <div className={formSubStatus === 'active' ? '' : 'sm:col-span-2'}>
+                <label htmlFor="seller-plan-label" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Plan Label (optional)
+                </label>
+                <input
+                  id="seller-plan-label"
+                  type="text"
+                  maxLength={VALIDATION.PLAN_LABEL_MAX}
+                  value={formPlanLabel}
+                  onChange={(e) => setFormPlanLabel(e.target.value)}
+                  placeholder="e.g. 30 Days Prepaid"
+                  className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+
+              <label className="sm:col-span-2 flex items-center gap-2.5 pt-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={formRegComplete}
+                  onChange={(e) => setFormRegComplete(e.target.checked)}
+                  className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                />
+                <span className="text-xs font-medium text-slate-700">
+                  Mark registration as complete (requires valid mobile number)
+                </span>
+              </label>
+
+              {editingSeller && !isOwnerEmail(editingSeller.sellerEmail) && (
+                <label className="sm:col-span-2 flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formAccountDeleted}
+                    onChange={(e) => setFormAccountDeleted(e.target.checked)}
+                    className="w-4 h-4 accent-red-600 cursor-pointer"
+                  />
+                  <span className="text-xs font-medium text-red-800">
+                    Soft-delete / mark account as <strong>inactive</strong> (uncheck to reactivate)
+                  </span>
+                </label>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={savingSeller}
+                onClick={closeSellerModal}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-xl hover:bg-slate-50 cursor-pointer min-h-[40px]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingSeller}
+                className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-xl hover:bg-emerald-700 disabled:opacity-60 cursor-pointer min-h-[40px]"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{savingSeller ? 'Saving...' : editingSeller ? 'Save Changes' : 'Add Seller'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

@@ -165,11 +165,11 @@ public final class PaymentNotificationParser {
     // Official Indian TRAI DLT transactional header format:
     // e.g. VM-HDFCBK, AD-SBIUPI-S, AX-SIB-S, JD-ICICIB-T, 50-HDFCBK-S, AX-FED-BNK-S
     private static final Pattern DLT_SENDER_PATTERN =
-        Pattern.compile("^[A-Z0-9]{2}-[A-Z0-9-]{2,14}(?:-[STPG])?$");
+        Pattern.compile("^[A-Z0-9]{2}[-_][A-Z0-9_-]{2,14}(?:[-_][STPG])?$");
 
     // Carrier-assigned pure alphanumeric DLT sender ID (direct GSM broadcast only; never a human phone number)
     private static final Pattern GSM_ALPHANUMERIC_HEADER_PATTERN =
-        Pattern.compile("^(?=(?:.*[A-Z]){2})[A-Z0-9-]{3,16}$");
+        Pattern.compile("^(?=(?:.*[A-Z]){2})[A-Z0-9_-]{3,18}$");
 
     // Official 5-6 digit bank shortcodes in India (e.g. 567676, 56161, 57575)
     private static final Pattern SHORTCODE_PATTERN =
@@ -192,6 +192,8 @@ public final class PaymentNotificationParser {
         "UJJIVAN", "UJJIVN", "CSB", "TMB", "DCB", "DBS", "HSBC", "SCBANK",
         "FINO", "IPPB", "JANA", "JSFB", "SURYOD", "UTKARS", "NSDL", "SARASW",
         "COSMOS", "NKGSB", "SVC", "TJSB", "JANATA", "SLICE", "JUPITR",
+        "FEDERL", "FEDB", "SIBL", "KGBANK", "KERALA", "CSBBK", "ESAFBK",
+        "CANBNK", "KOTAK", "INDUS", "AXIS", "ICICI", "HDFC", "UBOI", "CBIN",
         "GPAY", "PHONPE", "PHONEPE", "BHARPE", "BHIM", "NPCI", "UPI", "BANK", "BNK"
     };
 
@@ -220,7 +222,7 @@ public final class PaymentNotificationParser {
 
     // Strip anti-fraud disclaimer tails ("If not done by you...", "report unauthorized...") before debit checks
     private static final Pattern DISCLAIMER_TAIL_PATTERN = Pattern.compile(
-        "\\b(?:if\\s+(?:not\\s+(?:done|initiated|authorized)|this\\s+was\\s+not|debited\\s+in\\s+error|you\\s+have\\s+not)|in\\s+case\\s+(?:not\\s+done|of\\s+dispute|you\\s+did\\s+not)|not\\s+you\\s*\\?|to\\s+report\\s+(?:unauthorized|fraud)|for\\s+(?:dispute|queries|any\\s+issue)).*$",
+        "\\b(?:if\\s+(?:not\\s+(?:done|initiated|authorized)|this\\s+was\\s+not|debited\\s+(?:in\\s+error|wrongly|by\\s+mistake)|you\\s+have\\s+not)|in\\s+case\\s+(?:not\\s+done|of\\s+dispute|you\\s+did\\s+not)|not\\s+you\\s*\\?|to\\s+report\\s+(?:unauthorized|fraud)|for\\s+(?:dispute|queries|any\\s+issue)).*$",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -231,7 +233,7 @@ public final class PaymentNotificationParser {
     );
 
     private static final Pattern CREDIT_PATTERN = Pattern.compile(
-        "\\b(credited|received|recd\\.?|recvd\\.?|deposited|paid\\s+you|paid\\s+to\\s+you|sent\\s+you|sent\\s+to\\s+you|has\\s+paid|has\\s+sent\\s+(?:you\\s+)?(?:rs\\.?|inr\\.?|₹)|money\\s+received|payment\\s+received|received\\s+from|credited\\s+by|credited\\s+with|credited\\s+to|credit\\s*(?:by|of|for|to|with|in|alert|:|rs\\.?|inr\\.?|₹)|has\\s+a\\s+credit|cr\\.?(?:\\s*(?:by|to|of|with|for|in|rs\\.?|inr\\.?|₹|\\d|[:\\-]))|upi[\\s\\-/]*cr\\b|imps[\\s\\-/]*cr\\b|amt\\s+credited|upi\\s+credit|transferred\\s+to\\s+your|settled\\s+to\\s+your|added\\s+to\\s+your|money\\s+transfer\\s*[:\\-]\\s*(?:rs\\.?|inr\\.?|₹))",
+        "\\b(credited|crdtd\\.?|crdt\\.?|received|recd\\.?|recvd\\.?|deposited|paid\\s+you|paid\\s+to\\s+you|sent\\s+you|sent\\s+to\\s+you|has\\s+paid|has\\s+sent\\s+(?:you\\s+)?(?:rs\\.?|inr\\.?|₹)|money\\s+received|payment\\s+received|received\\s+from|credited\\s+by|credited\\s+with|credited\\s+to|credit\\s*(?:by|of|for|to|with|in|alert|:|rs\\.?|inr\\.?|₹)|has\\s+a\\s+credit|cr\\.?(?:\\s*(?:by|to|of|with|for|in|rs\\.?|inr\\.?|₹|\\d|[:\\-]))|upi[\\s\\-/]*cr\\b|imps[\\s\\-/]*cr\\b|amt\\s+credited|upi\\s+credit|transferred\\s+to\\s+your|settled\\s+to\\s+your|added\\s+to\\s+your|money\\s+transfer\\s*[:\\-]\\s*(?:rs\\.?|inr\\.?|₹))",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -242,10 +244,10 @@ public final class PaymentNotificationParser {
     );
 
     private static final Pattern[] AMOUNT_PATTERNS = new Pattern[] {
-        // Explicit currency prefix: Rs. 250.00, INR 1250.50, INR.500, Rs:250, ₹1,00,000
-        Pattern.compile("(?:rs\\.?|inr\\.?|₹)[:\\s]*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        // Explicit currency prefix: Rs. 250.00, Re. 1.00, INR 1250.50, INR.500, Rs:250, ₹1,00,000
+        Pattern.compile("(?:\\bre\\.?|rs\\.?|inr\\.?|₹)[:\\s]*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
         // SBI & Indian bank format without currency symbol: "credited by 1.00", "credited with 1250.50", "received 250"
-        Pattern.compile("(?:received|recd\\.?|recvd\\.?|credited|deposited|paid\\s+you|sent\\s+you|cr\\.?)\\s+(?:(?:by|with|of|for)\\s+)?(?:rs\\.?|inr\\.?|₹)?[:\\s]*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
+        Pattern.compile("(?:received|recd\\.?|recvd\\.?|credited|deposited|paid\\s+you|sent\\s+you|cr\\.?)\\s+(?:(?:by|with|of|for)\\s+)?(?:\\bre\\.?|rs\\.?|inr\\.?|₹)?[:\\s]*([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE),
         // Prefix-less amount before credit verb: "100.00 credited to A/c", "1.00 Cr to A/c"
         Pattern.compile("(?:^|[\\s:])([0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?)\\s+(?:has\\s+been\\s+|is\\s+)?(?:credited|deposited|received|recd\\.?|cr\\.?\\s*(?:to|in|by))\\b", Pattern.CASE_INSENSITIVE),
         // Currency suffix: 250 Rs, 1250.50 INR, 50 rupees
@@ -312,7 +314,7 @@ public final class PaymentNotificationParser {
             return new ParseOutcome(null, "excluded_chat");
         }
 
-        boolean isDirectSmsBroadcast = "sms_broadcast".equals(lowerPkg);
+        boolean isDirectSmsBroadcast = "sms_broadcast".equals(lowerPkg) || "sms_inbox".equals(lowerPkg);
         boolean isSmsApp = isDirectSmsBroadcast || isSmsAppPackage(packageName, lowerPkg);
         boolean isUpiApp = !isSmsApp && isUpiOrBankPackage(packageName, lowerPkg);
 
@@ -414,7 +416,7 @@ public final class PaymentNotificationParser {
     }
 
     private static boolean isSmsAppPackage(String packageName, String lowerPkg) {
-        if ("sms_broadcast".equals(lowerPkg)) return true;
+        if ("sms_broadcast".equals(lowerPkg) || "sms_inbox".equals(lowerPkg)) return true;
         if (SMS_APP_PACKAGES.contains(packageName)) return true;
         return lowerPkg.endsWith(".mms")
             || lowerPkg.endsWith(".messaging")

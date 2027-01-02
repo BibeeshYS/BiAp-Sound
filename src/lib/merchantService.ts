@@ -20,11 +20,15 @@ import {
   FREE_TRIAL_DAYS,
   FREE_TRIAL_PLAN_LABEL,
   VALIDATION,
+  getPaymentRetentionCutoffMs,
+  getPaymentTimeMs,
+  isOwnerEmail,
   normalizeUpiId,
   toUpiRegistryKey,
   type CreatePaymentInput,
   type MerchantProfile,
   type PaymentRecord,
+  type SimSlotFilter,
   type VoiceLanguageCode,
 } from '../types';
 
@@ -67,6 +71,16 @@ export function buildDeterministicPaymentId(
     .slice(0, VALIDATION.REFERENCE_ID_MAX);
 
   const upperCleaned = cleaned.toUpperCase();
+  const isSmsFingerprint = upperCleaned.startsWith('SMS_') && cleaned.length >= 12;
+  if (isSmsFingerprint) {
+    const normalizedSmsKey = upperCleaned.replace(/[^A-Z0-9_]/g, '');
+    return {
+      paymentId: `sms_${normalizedSmsKey}`.slice(0, 128),
+      referenceId: cleaned,
+      hasRealUtr: false,
+    };
+  }
+
   const isSynthetic =
     !cleaned ||
     cleaned.length < 8 ||
@@ -104,10 +118,12 @@ export function normalizeMobileNumber(raw: string): string {
 export function normalizeProfile(raw: Partial<MerchantProfile>, uid: string): MerchantProfile {
   const mobileNumber = typeof raw.mobileNumber === 'string' ? raw.mobileNumber : '';
   const upiId = typeof raw.upiId === 'string' ? raw.upiId : '';
-  const registrationComplete =
-    Boolean(raw.registrationComplete) &&
-    mobileNumber.replace(/\D/g, '').length >= 10 &&
-    upiId.includes('@');
+  const accountDeleted = Boolean(raw.accountDeleted);
+  const deletedAtMs =
+    typeof raw.deletedAtMs === 'number' && Number.isFinite(raw.deletedAtMs)
+      ? Math.max(0, raw.deletedAtMs)
+      : 0;
+  const registrationComplete = !accountDeleted && Boolean(raw.registrationComplete);
 
   const subscriptionStatus =
     raw.subscriptionStatus === 'active' ||
@@ -121,12 +137,21 @@ export function normalizeProfile(raw: Partial<MerchantProfile>, uid: string): Me
       ? Math.max(0, raw.subscriptionValidUntilMs)
       : 0;
 
+  const simSlotFilter: SimSlotFilter = raw.simSlotFilter === 'sim2' ? 'sim2' : 'sim1';
+  const rawAccountLast4 =
+    typeof raw.accountLast4 === 'string' ? raw.accountLast4.replace(/\D/g, '').slice(0, 4) : '';
+  const accountLast4 = rawAccountLast4.length === 4 ? rawAccountLast4 : '';
+
   return {
     ownerId: raw.ownerId || uid,
     sellerEmail: typeof raw.sellerEmail === 'string' ? raw.sellerEmail : '',
     shopName: raw.shopName || 'My Shop',
     mobileNumber,
     upiId,
+    simSlotFilter,
+    accountLast4,
+    accountDeleted,
+    deletedAtMs,
     registrationComplete,
     currency: raw.currency || 'INR',
     language: raw.language || 'en-IN',
@@ -254,6 +279,10 @@ export function createDefaultProfileData(
     shopName: cleanShop,
     mobileNumber: '',
     upiId: '',
+    simSlotFilter: 'sim1',
+    accountLast4: '',
+    accountDeleted: false,
+    deletedAtMs: 0,
     registrationComplete: false,
     currency: 'INR',
     language: 'en-IN',
@@ -313,6 +342,8 @@ export type MerchantProfileUpdate = Partial<
     | 'shopName'
     | 'mobileNumber'
     | 'upiId'
+    | 'simSlotFilter'
+    | 'accountLast4'
     | 'registrationComplete'
     | 'currency'
     | 'language'
@@ -364,6 +395,18 @@ export async function updateMerchantProfile(
     }
     sanitized.upiId = trimmed;
     normalizedNextUpi = trimmed;
+  }
+
+  if (updates.simSlotFilter === 'sim1' || updates.simSlotFilter === 'sim2') {
+    sanitized.simSlotFilter = updates.simSlotFilter;
+  }
+
+  if (typeof updates.accountLast4 === 'string') {
+    const cleanLast4 = updates.accountLast4.replace(/\D/g, '').slice(0, 4);
+    if (cleanLast4 && !VALIDATION.ACCOUNT_LAST4_REGEX.test(cleanLast4)) {
+      throw new Error('Enter exactly 4 digits for the bank account number, or leave it blank.');
+    }
+    sanitized.accountLast4 = cleanLast4;
   }
 
   if (typeof updates.registrationComplete === 'boolean') {
@@ -436,6 +479,12 @@ export async function updateMerchantProfile(
           }
         }
       }
+    } else if (upiChanged && !finalUpi && oldNormalizedUpi) {
+      const oldKey = toUpiRegistryKey(oldNormalizedUpi);
+      const oldSnap = await getDoc(doc(db, 'upiRegistry', oldKey));
+      if (oldSnap.exists() && (oldSnap.data() as { ownerUid?: string }).ownerUid === uid) {
+        batch.delete(doc(db, 'upiRegistry', oldKey));
+      }
     } else if (finalUpi) {
       const key = toUpiRegistryKey(finalUpi);
       const regRef = doc(db, 'upiRegistry', key);
@@ -501,6 +550,8 @@ export async function completeNewSellerRegistration(
     mobileNumber: string;
     upiId: string;
     language: VoiceLanguageCode;
+    simSlotFilter?: SimSlotFilter;
+    accountLast4?: string;
   }
 ): Promise<{ trialGranted: boolean; validUntilMs: number }> {
   const path = `merchants/${uid}`;
@@ -528,6 +579,12 @@ export async function completeNewSellerRegistration(
     );
   }
 
+  const cleanSimSlot: SimSlotFilter = data.simSlotFilter === 'sim2' ? 'sim2' : 'sim1';
+  const cleanAccountLast4 = (data.accountLast4 || '').replace(/\D/g, '').slice(0, 4);
+  if (cleanAccountLast4 && !VALIDATION.ACCOUNT_LAST4_REGEX.test(cleanAccountLast4)) {
+    throw new Error('Enter exactly 4 digits for the bank account number, or leave it blank.');
+  }
+
   try {
     const snap = await getDoc(ref);
     const existing = snap.exists()
@@ -544,6 +601,8 @@ export async function completeNewSellerRegistration(
       shopName: trimmedShop,
       mobileNumber: normalizedMobile,
       upiId: trimmedUpi,
+      simSlotFilter: cleanSimSlot,
+      accountLast4: cleanAccountLast4,
       language: data.language,
       currency: 'INR',
       registrationComplete: true,
@@ -612,6 +671,74 @@ export async function completeNewSellerRegistration(
   }
 }
 
+export async function removeOwnUpiId(uid: string): Promise<void> {
+  await updateMerchantProfile(uid, { upiId: '' });
+}
+
+export async function softDeleteMerchantProfile(
+  uid: string,
+  profile: MerchantProfile
+): Promise<void> {
+  if (isOwnerEmail(profile.sellerEmail)) {
+    throw new Error('The BiAp Sound owner account cannot be removed.');
+  }
+  const path = `merchants/${uid}`;
+  const merchantRef = doc(db, 'merchants', uid);
+
+  try {
+    const batch = writeBatch(db);
+
+    // Clean up any linked counter speaker devices owned by this user
+    try {
+      const devicesSnap = await getDocs(collection(db, 'merchants', uid, 'counterDevices'));
+      devicesSnap.docs.forEach((d) => batch.delete(d.ref));
+    } catch {
+      // Ignore if empty
+    }
+
+    // Release the user's UPI registry lock so it can be reused later
+    const oldNormalizedUpi = normalizeUpiId(profile.upiId || '');
+    if (oldNormalizedUpi && VALIDATION.UPI_ID_REGEX.test(oldNormalizedUpi)) {
+      const regRef = doc(db, 'upiRegistry', toUpiRegistryKey(oldNormalizedUpi));
+      const regSnap = await getDoc(regRef);
+      if (regSnap.exists() && (regSnap.data() as { ownerUid?: string }).ownerUid === uid) {
+        batch.delete(regRef);
+      }
+    }
+
+    const deletedAtMs = Date.now();
+    batch.update(merchantRef, {
+      accountDeleted: true,
+      deletedAtMs,
+      upiId: '',
+      registrationComplete: false,
+      subscriptionStatus: 'inactive',
+      subscriptionValidUntilMs: 0,
+      subscriptionPlanLabel: 'Removed by User',
+      updatedAt: serverTimestamp(),
+    });
+
+    const stateRef = doc(db, 'merchants', uid, 'counterState', 'live');
+    const stateSnap = await getDoc(stateRef);
+    if (stateSnap.exists()) {
+      batch.update(stateRef, {
+        upiId: '',
+        subscriptionStatus: 'inactive',
+        subscriptionValidUntilMs: 0,
+        subscriptionPlanLabel: 'Removed by User',
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('owner account cannot be removed')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function recordPayment(uid: string, input: CreatePaymentInput): Promise<string> {
   const amount = Math.round(Number(input.amount) * 100) / 100;
   if (!Number.isFinite(amount) || amount <= 0 || amount > VALIDATION.AMOUNT_MAX) {
@@ -629,13 +756,23 @@ export async function recordPayment(uid: string, input: CreatePaymentInput): Pro
     input.method
   );
   const note = input.note.trim().slice(0, VALIDATION.NOTE_MAX);
+  const announced = Boolean(input.announced);
+  const hasValidReceivedAtMs =
+    typeof input.receivedAtMs === 'number' &&
+    Number.isFinite(input.receivedAtMs) &&
+    input.receivedAtMs > 0 &&
+    input.receivedAtMs <= Date.now() + 10 * 60 * 1000;
+  const receivedAtMsField = hasValidReceivedAtMs
+    ? { receivedAtMs: Math.floor(input.receivedAtMs!) }
+    : {};
+  const isDeterministicSmsId = paymentId.startsWith('sms_');
 
   const path = `merchants/${uid}/payments/${paymentId}`;
   const ref = doc(db, 'merchants', uid, 'payments', paymentId);
 
   try {
-    // 1. UTR-based deduplication: if this exact UTR was already recorded, do not create a duplicate
-    if (hasRealUtr) {
+    // 1. Deterministic deduplication: if this exact UTR or SMS fingerprint already exists, skip duplicate write
+    if (hasRealUtr || isDeterministicSmsId) {
       const existingSnap = await getDoc(ref);
       if (existingSnap.exists()) {
         return paymentId;
@@ -646,30 +783,32 @@ export async function recordPayment(uid: string, input: CreatePaymentInput): Pro
       //    and Counter phones see strictly ONE transaction with the official UTR.
       let replacedRecentTempDocId: string | null = null;
       let replacedTempData: Partial<PaymentRecord> | null = null;
-      try {
-        const recentQ = query(
-          collection(db, 'merchants', uid, 'payments'),
-          where('ownerId', '==', uid),
-          where('amount', '==', amount),
-          limit(5)
-        );
-        const recentSnaps = await getDocs(recentQ);
-        const nowMs = Date.now();
-        for (const d of recentSnaps.docs) {
-          const data = d.data() as Partial<PaymentRecord>;
-          const createdMs = data.createdAt ? data.createdAt.toMillis() : 0;
-          const isTempAuto =
-            d.id.startsWith('p_') &&
-            typeof data.referenceId === 'string' &&
-            data.referenceId.toUpperCase().startsWith('AUTO');
-          if (isTempAuto && createdMs > 0 && nowMs - createdMs <= 90_000) {
-            replacedRecentTempDocId = d.id;
-            replacedTempData = data;
-            break;
+      if (hasRealUtr) {
+        try {
+          const recentQ = query(
+            collection(db, 'merchants', uid, 'payments'),
+            where('ownerId', '==', uid),
+            where('amount', '==', amount),
+            limit(5)
+          );
+          const recentSnaps = await getDocs(recentQ);
+          const anchorMs = hasValidReceivedAtMs ? Math.floor(input.receivedAtMs!) : Date.now();
+          for (const d of recentSnaps.docs) {
+            const data = d.data() as Partial<PaymentRecord>;
+            const createdMs = getPaymentTimeMs(data, 0);
+            const isTempAuto =
+              d.id.startsWith('p_') &&
+              typeof data.referenceId === 'string' &&
+              data.referenceId.toUpperCase().startsWith('AUTO');
+            if (isTempAuto && createdMs > 0 && Math.abs(anchorMs - createdMs) <= 90_000) {
+              replacedRecentTempDocId = d.id;
+              replacedTempData = data;
+              break;
+            }
           }
+        } catch {
+          // Proceed with standard UTR creation if lookup fails
         }
-      } catch {
-        // Proceed with standard UTR creation if lookup fails
       }
 
       if (replacedRecentTempDocId) {
@@ -696,6 +835,7 @@ export async function recordPayment(uid: string, input: CreatePaymentInput): Pro
           note,
           status: 'received',
           announced: true,
+          ...receivedAtMsField,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -716,13 +856,52 @@ export async function recordPayment(uid: string, input: CreatePaymentInput): Pro
       referenceId,
       note,
       status: 'received',
-      announced: false,
+      announced,
+      ...receivedAtMsField,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
     return paymentId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+/**
+ * Enforces the 3-day payment history retention policy by deleting any payment
+ * documents older than Today, Yesterday, and 2 days ago (local calendar days).
+ */
+export async function purgeExpiredPayments(uid: string): Promise<number> {
+  const path = `merchants/${uid}/payments`;
+  const cutoffMs = getPaymentRetentionCutoffMs();
+  let deletedCount = 0;
+
+  try {
+    const q = query(
+      collection(db, 'merchants', uid, 'payments'),
+      where('ownerId', '==', uid),
+      limit(300)
+    );
+    const snap = await getDocs(q);
+    const expiredRefs = snap.docs
+      .filter((d) => {
+        const data = d.data() as Partial<PaymentRecord>;
+        const ms = getPaymentTimeMs(data, 0);
+        return ms > 0 && ms < cutoffMs;
+      })
+      .map((d) => d.ref);
+
+    const chunkSize = 400;
+    for (let i = 0; i < expiredRefs.length; i += chunkSize) {
+      const batch = writeBatch(db);
+      const chunk = expiredRefs.slice(i, i + chunkSize);
+      chunk.forEach((docRef) => batch.delete(docRef));
+      await batch.commit();
+      deletedCount += chunk.length;
+    }
+    return deletedCount;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -810,30 +989,37 @@ export function subscribeToPayments(
   const q = query(
     collection(db, 'merchants', merchantId, 'payments'),
     where('ownerId', '==', merchantId),
-    limit(150)
+    limit(250)
   );
   let isInitial = true;
 
   return onSnapshot(
     q,
     (snapshot) => {
+      const cutoffMs = getPaymentRetentionCutoffMs();
       const addedIds: string[] = [];
       if (!isInitial) {
         snapshot.docChanges().forEach((change) => {
           if (change.type === 'added') {
-            addedIds.push(change.doc.id);
+            const data = change.doc.data() as Partial<PaymentRecord>;
+            const ms = getPaymentTimeMs(data, Number.MAX_SAFE_INTEGER);
+            if (ms >= cutoffMs) {
+              addedIds.push(change.doc.id);
+            }
           }
         });
       }
 
-      const items: PaymentRecord[] = snapshot.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<PaymentRecord, 'id'>),
-      }));
+      const items: PaymentRecord[] = snapshot.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<PaymentRecord, 'id'>),
+        }))
+        .filter((item) => getPaymentTimeMs(item, Number.MAX_SAFE_INTEGER) >= cutoffMs);
 
       items.sort((a, b) => {
-        const tA = a.createdAt ? a.createdAt.toMillis() : Number.MAX_SAFE_INTEGER;
-        const tB = b.createdAt ? b.createdAt.toMillis() : Number.MAX_SAFE_INTEGER;
+        const tA = getPaymentTimeMs(a, Number.MAX_SAFE_INTEGER);
+        const tB = getPaymentTimeMs(b, Number.MAX_SAFE_INTEGER);
         if (tA !== tB) return tB - tA;
         return a.id.localeCompare(b.id);
       });

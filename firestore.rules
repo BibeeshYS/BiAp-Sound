@@ -88,6 +88,10 @@ service cloud.firestore {
       return val is string && val in ['pending', 'approved', 'rejected'];
     }
 
+    function isValidSimSlotFilter(val) {
+      return val is string && val in ['all', 'sim1', 'sim2'];
+    }
+
     // Seller may only submit a recharge request if inactive/expired OR within 3 days (+10 min clock tolerance) of expiry
     function isEligibleForRecharge(merchantData) {
       return !('subscriptionStatus' in merchantData)
@@ -105,7 +109,8 @@ service cloud.firestore {
         'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'ownerId', 'sellerEmail', 'shopName', 'mobileNumber', 'upiId', 'registrationComplete',
+        'ownerId', 'sellerEmail', 'shopName', 'mobileNumber', 'upiId',
+        'simSlotFilter', 'accountLast4', 'accountDeleted', 'deletedAtMs', 'registrationComplete',
         'currency', 'language', 'voiceRate', 'voiceVolume', 'chimeStyle',
         'announcePayer', 'announceMethod', 'minAlertAmount',
         'subscriptionStatus', 'subscriptionValidUntilMs', 'subscriptionPlanLabel',
@@ -119,6 +124,10 @@ service cloud.firestore {
       && data.mobileNumber.matches('^(\\+?[0-9]{10,15})?$')
       && data.upiId is string && data.upiId.size() <= 100
       && data.upiId.matches('^([a-zA-Z0-9._\\-]{2,64}@[a-zA-Z0-9.\\-]{2,32})?$')
+      && (!('simSlotFilter' in data) || isValidSimSlotFilter(data.simSlotFilter))
+      && (!('accountLast4' in data) || (data.accountLast4 is string && data.accountLast4.size() <= 4 && data.accountLast4.matches('^([0-9]{4})?$')))
+      && (!('accountDeleted' in data) || data.accountDeleted is bool)
+      && (!('deletedAtMs' in data) || (data.deletedAtMs is number && data.deletedAtMs >= 0 && data.deletedAtMs <= 4102444800000))
       && data.registrationComplete is bool
       && isValidCurrency(data.currency)
       && isValidLanguage(data.language)
@@ -248,7 +257,7 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'merchantId', 'ownerId', 'amount', 'currency', 'method',
         'provider', 'payerName', 'cardLast4', 'referenceId',
-        'note', 'status', 'announced', 'createdAt', 'updatedAt'
+        'note', 'status', 'announced', 'receivedAtMs', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.merchantId)
       && data.merchantId == merchantId
@@ -265,6 +274,7 @@ service cloud.firestore {
       && data.note is string && data.note.size() <= 140
       && isValidPaymentStatus(data.status)
       && data.announced is bool
+      && (!('receivedAtMs' in data) || (data.receivedAtMs is number && data.receivedAtMs >= 0 && data.receivedAtMs <= request.time.toMillis() + 600000))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -374,7 +384,7 @@ service cloud.firestore {
       allow create: if isVerified()
         && isValidId(upiKey)
         && isValidUpiRegistryEntry(incoming())
-        && incoming().ownerUid == request.auth.uid
+        && (incoming().ownerUid == request.auth.uid || isOwnerAdmin())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -588,14 +598,26 @@ service cloud.firestore {
 
       allow create: if isVerified()
         && isValidId(merchantId)
-        && merchantId == request.auth.uid
-        && isValidMerchantProfile(incoming(), request.auth.uid)
-        && incoming().registrationComplete == false
-        && (!('subscriptionStatus' in incoming()) || incoming().subscriptionStatus == 'inactive')
-        && (!('subscriptionValidUntilMs' in incoming()) || incoming().subscriptionValidUntilMs == 0)
-        && (!('subscriptionPlanLabel' in incoming()) || incoming().subscriptionPlanLabel == '')
+        && isValidMerchantProfile(incoming(), merchantId)
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          (
+            merchantId == request.auth.uid
+            && incoming().registrationComplete == false
+            && (!('subscriptionStatus' in incoming()) || incoming().subscriptionStatus == 'inactive')
+            && (!('subscriptionValidUntilMs' in incoming()) || incoming().subscriptionValidUntilMs == 0)
+            && (!('subscriptionPlanLabel' in incoming()) || incoming().subscriptionPlanLabel == '')
+          )
+          ||
+          (
+            isOwnerAdmin()
+            && (
+              incoming().upiId == ''
+              || ownsUpiRegistryAfter(incoming().upiId, merchantId)
+            )
+          )
+        );
 
       allow update: if isVerified()
         && isValidId(merchantId)
@@ -605,11 +627,22 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action 1 (Owner Admin): Activate, extend, or suspend seller prepaid validity
+          // Action 1 (Owner Admin): Modify seller profile, SIM/account filters, soft-delete state, registration status, or prepaid validity
           (
             isOwnerAdmin()
+            && (
+              incoming().upiId == existing().upiId
+              || incoming().upiId == ''
+              || upiKeyOf(incoming().upiId) == upiKeyOf(existing().upiId)
+              || ownsUpiRegistryAfter(incoming().upiId, merchantId)
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'subscriptionStatus', 'subscriptionValidUntilMs', 'subscriptionPlanLabel', 'updatedAt'
+              'sellerEmail', 'shopName', 'mobileNumber', 'upiId',
+              'simSlotFilter', 'accountLast4', 'accountDeleted', 'deletedAtMs', 'registrationComplete',
+              'currency', 'language', 'voiceRate', 'voiceVolume', 'chimeStyle',
+              'announcePayer', 'announceMethod', 'minAlertAmount',
+              'subscriptionStatus', 'subscriptionValidUntilMs', 'subscriptionPlanLabel',
+              'updatedAt'
             ])
           )
           ||
@@ -617,6 +650,7 @@ service cloud.firestore {
           (
             merchantId == request.auth.uid
             && existing().registrationComplete == false
+            && (!('accountDeleted' in existing()) || existing().accountDeleted == false)
             && incoming().registrationComplete == true
             && (!('subscriptionStatus' in existing()) || existing().subscriptionStatus == 'inactive')
             && (!('subscriptionValidUntilMs' in existing()) || existing().subscriptionValidUntilMs == 0)
@@ -626,7 +660,8 @@ service cloud.firestore {
             && incoming().subscriptionValidUntilMs <= request.time.toMillis() + 1296900000
             && ownsUpiRegistryAfter(incoming().upiId, request.auth.uid)
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'sellerEmail', 'shopName', 'mobileNumber', 'upiId', 'registrationComplete',
+              'sellerEmail', 'shopName', 'mobileNumber', 'upiId',
+              'simSlotFilter', 'accountLast4', 'registrationComplete',
               'currency', 'language', 'voiceRate', 'voiceVolume', 'chimeStyle',
               'announcePayer', 'announceMethod', 'minAlertAmount',
               'subscriptionStatus', 'subscriptionValidUntilMs', 'subscriptionPlanLabel',
@@ -634,9 +669,10 @@ service cloud.firestore {
             ])
           )
           ||
-          // Action 3 (Seller Self — Regular Settings Update): Update profile & voice preferences without touching validity or reverting registration
+          // Action 3 (Seller Self — Regular Settings Update): Update profile & voice preferences (or clear UPI) without touching validity or soft-delete state
           (
             merchantId == request.auth.uid
+            && (!('accountDeleted' in existing()) || existing().accountDeleted == false)
             && (existing().registrationComplete == false || incoming().registrationComplete == true)
             && (
               incoming().upiId == existing().upiId
@@ -645,15 +681,34 @@ service cloud.firestore {
               || ownsUpiRegistryAfter(incoming().upiId, request.auth.uid)
             )
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'sellerEmail', 'shopName', 'mobileNumber', 'upiId', 'registrationComplete',
+              'sellerEmail', 'shopName', 'mobileNumber', 'upiId',
+              'simSlotFilter', 'accountLast4', 'registrationComplete',
               'currency', 'language', 'voiceRate', 'voiceVolume', 'chimeStyle',
               'announcePayer', 'announceMethod', 'minAlertAmount',
               'updatedAt'
             ])
           )
+          ||
+          // Action 4 (Seller Self — Soft Delete Profile): Mark own profile inactive, release UPI, and disable validity
+          (
+            merchantId == request.auth.uid
+            && incoming().accountDeleted == true
+            && incoming().deletedAtMs is number
+            && incoming().deletedAtMs > 0
+            && incoming().upiId == ''
+            && incoming().registrationComplete == false
+            && incoming().subscriptionStatus == 'inactive'
+            && incoming().subscriptionValidUntilMs == 0
+            && incoming().subscriptionPlanLabel == 'Removed by User'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'accountDeleted', 'deletedAtMs', 'upiId', 'registrationComplete',
+              'subscriptionStatus', 'subscriptionValidUntilMs', 'subscriptionPlanLabel',
+              'updatedAt'
+            ])
+          )
         );
 
-      allow delete: if false;
+      allow delete: if isOwnerAdmin() && isValidId(merchantId);
 
       // --- Subcollection: /merchants/{merchantId}/counterState/{stateId} ---
       // Non-PII mirror of shop QR, voice preferences, and subscription validity readable by approved counter phones
@@ -689,11 +744,13 @@ service cloud.firestore {
           && incoming().merchantId == existing().merchantId
           && incoming().updatedAt == request.time
           && (
-            // Action 1 (Owner Admin): Sync updated prepaid subscription validity for linked counter phones
+            // Action 1 (Owner Admin): Sync updated shop details and prepaid subscription validity for linked counter phones
             (
               isOwnerAdmin()
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'subscriptionStatus', 'subscriptionValidUntilMs', 'subscriptionPlanLabel', 'updatedAt'
+                'shopName', 'upiId', 'currency', 'language',
+                'subscriptionStatus', 'subscriptionValidUntilMs', 'subscriptionPlanLabel',
+                'updatedAt'
               ])
             )
             ||
@@ -710,7 +767,7 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if false;
+        allow delete: if isOwnerAdmin() && isValidId(merchantId) && stateId == 'live';
       }
 
       // --- Subcollection: /merchants/{merchantId}/counterDevices/{counterUid} ---
@@ -807,6 +864,10 @@ service cloud.firestore {
           && incoming().payerName == existing().payerName
           && incoming().cardLast4 == existing().cardLast4
           && incoming().referenceId == existing().referenceId
+          && (
+            (!('receivedAtMs' in existing()) && !('receivedAtMs' in incoming()))
+            || (('receivedAtMs' in existing()) && ('receivedAtMs' in incoming()) && incoming().receivedAtMs == existing().receivedAtMs)
+          )
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           // Terminal State Locking: refunded payments cannot be modified

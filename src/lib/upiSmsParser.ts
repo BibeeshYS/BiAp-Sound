@@ -22,13 +22,13 @@ export type SmsVerificationResult =
     };
 
 const CREDIT_KEYWORDS =
-  /\b(credited|received|recd\.?|recvd\.?|credit\s*(?:alert|by|of|for|to|with|in|:|rs\.?|inr\.?|₹)|has\s+a\s+credit|deposited|paid\s+you|paid\s+to\s+you|sent\s+you|sent\s+to\s+you|added\s+to\s+your|settled\s+to\s+your|transferred\s+to\s+your|cr\.?(?:\s*(?:by|to|of|with|for|in|rs\.?|inr\.?|₹|\d|[:\-]))|upi[\s\-/]*cr\b|imps[\s\-/]*cr\b|money\s+transfer\s*[:\-]\s*(?:rs\.?|inr\.?|₹))/i;
+  /\b(credited|crdtd\.?|crdt\.?|received|recd\.?|recvd\.?|credit\s*(?:alert|by|of|for|to|with|in|:|rs\.?|inr\.?|₹)|has\s+a\s+credit|deposited|paid\s+you|paid\s+to\s+you|sent\s+you|sent\s+to\s+you|added\s+to\s+your|settled\s+to\s+your|transferred\s+to\s+your|cr\.?(?:\s*(?:by|to|of|with|for|in|rs\.?|inr\.?|₹|\d|[:\-]))|upi[\s\-/]*cr\b|imps[\s\-/]*cr\b|money\s+transfer\s*[:\-]\s*(?:rs\.?|inr\.?|₹))/i;
 
 const HARD_DEBIT_KEYWORDS =
   /\b(debited|withdrawn|spent|purchase\s+of|deducted|you\s+paid|you\s+sent|dr\.?\s+from|auto-?pay\s+debited|collect\s+request|has\s+requested|requesting\s+money|payment\s+declined|transaction\s+declined|payment\s+failed|transaction\s+failed|has\s+been\s+reversed|is\s+reversed|was\s+reversed)\b/i;
 
 const DISCLAIMER_TAIL_PATTERN =
-  /\b(?:if\s+(?:not\s+(?:done|initiated|authorized)|this\s+was\s+not|debited\s+in\s+error|you\s+have\s+not)|in\s+case\s+(?:not\s+done|of\s+dispute|you\s+did\s+not)|not\s+you\s*\?|to\s+report\s+(?:unauthorized|fraud)|for\s+(?:dispute|queries|any\s+issue)).*$/i;
+  /\b(?:if\s+(?:not\s+(?:done|initiated|authorized)|this\s+was\s+not|debited\s+(?:in\s+error|wrongly|by\s+mistake)|you\s+have\s+not)|in\s+case\s+(?:not\s+done|of\s+dispute|you\s+did\s+not)|not\s+you\s*\?|to\s+report\s+(?:unauthorized|fraud)|for\s+(?:dispute|queries|any\s+issue)).*$/i;
 
 const SOFT_OUTGOING_KEYWORDS =
   /\b(?:paid\s+to|sent\s+to|transferred\s+to)\s+(?!your\b|you\b|a\/c\b|acct\b)/i;
@@ -44,8 +44,8 @@ const BALANCE_TAIL_PATTERN =
   /(?:\b(?:avl\.?|avail\.?|available|total|clear|closing|curr(?:ent)?)\s*bal(?:ance)?|\bavlbal|\bbal(?:ance)?\s*(?:is|:|-|rs\.?|inr\.?|₹)).*$/i;
 
 const AMOUNT_PATTERNS = [
-  /(?:rs\.?|inr\.?|₹)[:\s]*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
-  /(?:credited|received|recd\.?|recvd\.?|deposited|paid\s+you|sent\s+you|cr\.?)\s+(?:(?:by|with|of|for)\s+)?(?:rs\.?|inr\.?|₹)?[:\s]*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
+  /(?:\bre\.?|rs\.?|inr\.?|₹)[:\s]*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
+  /(?:credited|received|recd\.?|recvd\.?|deposited|paid\s+you|sent\s+you|cr\.?)\s+(?:(?:by|with|of|for)\s+)?(?:\bre\.?|rs\.?|inr\.?|₹)?[:\s]*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/i,
   /(?:^|[\s:])([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)\s+(?:has\s+been\s+|is\s+)?(?:credited|deposited|received|recd\.?|cr\.?\s*(?:to|in|by))\b/i,
   /([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)\s*(?:rs\.?|inr\.?|rupees?|₹)/i,
 ];
@@ -217,6 +217,49 @@ export function verifyReceivedSms(
         ? 'Verified UPI Credit SMS'
         : 'Verified Bank Credit SMS',
   };
+}
+
+const EXPLICIT_ACCOUNT_SUFFIX_PATTERN =
+  /(?:\ba\/c(?:\s*no\.?)?|\bacct(?:\s*no\.?)?|\baccount(?:\s*(?:no\.?|number))?|\bac(?:\s*no\.?)?)(?:\s*(?:no\.?|number|ending(?:\s+(?:with|in))?))?[\s:.\-#x*•]*([0-9]{3,18})/gi;
+
+const MASKED_ACCOUNT_SUFFIX_PATTERN = /(?:[x*•]{2,}|\.{3})([0-9]{4})\b/gi;
+
+export function extractAccountSuffixes(smsText: string): string[] {
+  const found: string[] = [];
+  if (!smsText) return found;
+  for (const match of smsText.matchAll(EXPLICIT_ACCOUNT_SUFFIX_PATTERN)) {
+    if (match[1]) found.push(match[1]);
+  }
+  if (found.length === 0) {
+    for (const match of smsText.matchAll(MASKED_ACCOUNT_SUFFIX_PATTERN)) {
+      if (match[1]) found.push(match[1]);
+    }
+  }
+  return found;
+}
+
+/**
+ * Checks whether an SMS's bank account suffix matches the registered last 4 digits.
+ * If the SMS contains no masked/explicit account digits, allows it so banks that omit A/c digits aren't dropped.
+ */
+export function matchesAccountLast4(
+  smsText: string,
+  expectedLast4?: string | null
+): { ok: boolean; foundSuffix?: string } {
+  const expected = (expectedLast4 || '').replace(/\D/g, '').slice(0, 4);
+  if (expected.length !== 4) {
+    return { ok: true };
+  }
+  const suffixes = extractAccountSuffixes(smsText);
+  if (suffixes.length === 0) {
+    return { ok: true };
+  }
+  for (const raw of suffixes) {
+    if (raw.endsWith(expected) || (raw.length === 3 && expected.endsWith(raw))) {
+      return { ok: true, foundSuffix: raw.slice(-4) };
+    }
+  }
+  return { ok: false, foundSuffix: suffixes[0].slice(-4) };
 }
 
 export function toCreatePaymentInput(parsed: ParsedUpiNotification): CreatePaymentInput {

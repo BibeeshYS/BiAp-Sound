@@ -94,6 +94,7 @@ if (!manifest.includes('android.permission.FOREGROUND_SERVICE')) {
 }
 
 for (const perm of [
+  'android.permission.READ_PHONE_STATE',
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   'android.permission.ACCESS_WIFI_STATE',
   'android.permission.ACCESS_NETWORK_STATE',

@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -16,6 +17,7 @@ import {
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
   buildCounterStateWritePayload,
+  checkUpiIdAvailability,
   normalizeMobileNumber,
   normalizeProfile,
 } from './merchantService';
@@ -23,11 +25,17 @@ import {
   DEFAULT_APP_VERSION_CONFIG,
   DEFAULT_SUBSCRIPTION_CONFIG,
   VALIDATION,
+  isOwnerEmail,
+  normalizeUpiId,
+  toUpiRegistryKey,
   type AppVersionConfig,
   type MerchantProfile,
   type PrepaidPlanCode,
   type RechargeRequest,
+  type SimSlotFilter,
   type SubscriptionConfig,
+  type SubscriptionStatus,
+  type VoiceLanguageCode,
 } from '../types';
 
 const CONFIG_DOC_PATH = 'appConfig/subscription';
@@ -602,5 +610,436 @@ export async function ownerRevokeSellerValidity(
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+const SAFE_DOC_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function generateManualSellerId(): string {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let suffix = '';
+  for (let i = 0; i < 6; i += 1) {
+    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return `seller_${Date.now()}_${suffix}`;
+}
+
+export interface OwnerSellerInput {
+  customId?: string;
+  shopName: string;
+  sellerEmail: string;
+  mobileNumber: string;
+  upiId: string;
+  language: VoiceLanguageCode;
+  simSlotFilter: SimSlotFilter;
+  accountLast4: string;
+  accountDeleted?: boolean;
+  registrationComplete: boolean;
+  subscriptionStatus: SubscriptionStatus;
+  /** Number of validity days from today when status is 'active'. Pass null on edit to keep current expiry. */
+  validityDays: number | null;
+  subscriptionPlanLabel: string;
+}
+
+function validateAndSanitizeOwnerSellerInput(input: OwnerSellerInput) {
+  const shopName = input.shopName.trim().slice(0, VALIDATION.SHOP_NAME_MAX);
+  if (shopName.length < VALIDATION.SHOP_NAME_MIN) {
+    throw new Error('Shop name cannot be empty.');
+  }
+
+  const sellerEmail = input.sellerEmail.trim().slice(0, VALIDATION.SELLER_EMAIL_MAX);
+  if (sellerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sellerEmail)) {
+    throw new Error('Enter a valid seller email address, or leave it blank.');
+  }
+
+  const mobileNumber = normalizeMobileNumber(input.mobileNumber).slice(0, VALIDATION.MOBILE_MAX);
+  if (mobileNumber && !VALIDATION.MOBILE_REGEX.test(mobileNumber)) {
+    throw new Error('Enter a valid 10 to 15 digit mobile number, or leave it blank.');
+  }
+
+  const upiId = normalizeUpiId(input.upiId).slice(0, VALIDATION.UPI_ID_MAX);
+  if (upiId && !VALIDATION.UPI_ID_REGEX.test(upiId)) {
+    throw new Error('Enter a valid UPI ID such as shopname@okaxis or 9876543210@ybl.');
+  }
+
+  const simSlotFilter: SimSlotFilter = input.simSlotFilter === 'sim2' ? 'sim2' : 'sim1';
+
+  const accountLast4 = input.accountLast4.replace(/\D/g, '').slice(0, 4);
+  if (accountLast4 && !VALIDATION.ACCOUNT_LAST4_REGEX.test(accountLast4)) {
+    throw new Error('Enter exactly 4 digits for the bank account number, or leave it blank.');
+  }
+
+  const accountDeleted = Boolean(input.accountDeleted);
+  const registrationComplete = !accountDeleted && Boolean(input.registrationComplete);
+  if (registrationComplete && mobileNumber.replace(/\D/g, '').length < 10) {
+    throw new Error('Enter a valid Mobile Number to mark registration as complete.');
+  }
+
+  const subscriptionStatus: SubscriptionStatus =
+    input.subscriptionStatus === 'active' ||
+    input.subscriptionStatus === 'inactive' ||
+    input.subscriptionStatus === 'suspended'
+      ? input.subscriptionStatus
+      : 'inactive';
+
+  const subscriptionPlanLabel = input.subscriptionPlanLabel
+    .trim()
+    .slice(0, VALIDATION.PLAN_LABEL_MAX);
+
+  return {
+    shopName,
+    sellerEmail,
+    mobileNumber,
+    upiId,
+    language: input.language || 'en-IN',
+    simSlotFilter,
+    accountLast4,
+    registrationComplete,
+    subscriptionStatus,
+    subscriptionPlanLabel,
+  };
+}
+
+export async function ownerCreateSeller(input: OwnerSellerInput): Promise<MerchantProfile> {
+  const clean = validateAndSanitizeOwnerSellerInput(input);
+  const rawCustomId = (input.customId || '').trim();
+  if (rawCustomId && !SAFE_DOC_ID_REGEX.test(rawCustomId)) {
+    throw new Error('User ID can only contain letters, numbers, hyphens, and underscores.');
+  }
+  const sellerId = rawCustomId || generateManualSellerId();
+  const path = `merchants/${sellerId}`;
+  const merchantRef = doc(db, 'merchants', sellerId);
+
+  let subscriptionValidUntilMs = 0;
+  let subscriptionPlanLabel = clean.subscriptionPlanLabel;
+  if (clean.subscriptionStatus === 'active') {
+    const rawDays = input.validityDays === null ? 30 : Math.round(Number(input.validityDays));
+    if (!Number.isFinite(rawDays) || rawDays < 1 || rawDays > 730) {
+      throw new Error('Enter validity days between 1 and 730 for an active seller.');
+    }
+    subscriptionValidUntilMs = Date.now() + rawDays * DAY_MS;
+    if (!subscriptionPlanLabel) {
+      subscriptionPlanLabel = `${rawDays} Days Owner Added`.slice(0, VALIDATION.PLAN_LABEL_MAX);
+    }
+  } else if (clean.subscriptionStatus === 'suspended' && !subscriptionPlanLabel) {
+    subscriptionPlanLabel = 'Suspended by Owner';
+  }
+
+  try {
+    const existingSnap = await getDoc(merchantRef);
+    if (existingSnap.exists()) {
+      throw new Error('A seller with this User ID already exists.');
+    }
+
+    let upiAvail: { available: boolean; ownedBySelf: boolean } = {
+      available: true,
+      ownedBySelf: false,
+    };
+    if (clean.upiId) {
+      upiAvail = await checkUpiIdAvailability(clean.upiId, sellerId);
+      if (!upiAvail.available) {
+        throw new Error('This UPI ID is already registered to another BiAp Sound account.');
+      }
+    }
+
+    const batch = writeBatch(db);
+    if (clean.upiId) {
+      const upiRef = doc(db, 'upiRegistry', toUpiRegistryKey(clean.upiId));
+      if (upiAvail.ownedBySelf) {
+        batch.update(upiRef, {
+          shopName: clean.shopName,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(upiRef, {
+          upiId: clean.upiId,
+          ownerUid: sellerId,
+          shopName: clean.shopName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const profileData = {
+      ownerId: sellerId,
+      sellerEmail: clean.sellerEmail,
+      shopName: clean.shopName,
+      mobileNumber: clean.mobileNumber,
+      upiId: clean.upiId,
+      simSlotFilter: clean.simSlotFilter,
+      accountLast4: clean.accountLast4,
+      accountDeleted: false,
+      deletedAtMs: 0,
+      registrationComplete: clean.registrationComplete,
+      currency: 'INR' as const,
+      language: clean.language,
+      voiceRate: 1.0,
+      voiceVolume: 1.0,
+      chimeStyle: 'classic' as const,
+      announcePayer: true,
+      announceMethod: true,
+      minAlertAmount: 0,
+      subscriptionStatus: clean.subscriptionStatus,
+      subscriptionValidUntilMs,
+      subscriptionPlanLabel,
+    };
+
+    batch.set(merchantRef, {
+      ...profileData,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const stateRef = doc(db, 'merchants', sellerId, 'counterState', 'live');
+    batch.set(stateRef, buildCounterStateWritePayload(sellerId, profileData));
+
+    await batch.commit();
+    return normalizeProfile(profileData, sellerId);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('already exists') ||
+        error.message.includes('already registered'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function ownerUpdateSeller(
+  sellerId: string,
+  input: OwnerSellerInput
+): Promise<void> {
+  if (!SAFE_DOC_ID_REGEX.test(sellerId)) {
+    throw new Error('Invalid seller ID.');
+  }
+  const clean = validateAndSanitizeOwnerSellerInput(input);
+  const path = `merchants/${sellerId}`;
+  const merchantRef = doc(db, 'merchants', sellerId);
+
+  try {
+    const existingSnap = await getDoc(merchantRef);
+    if (!existingSnap.exists()) {
+      throw new Error('Seller account no longer exists.');
+    }
+    const existing = normalizeProfile(existingSnap.data() as Partial<MerchantProfile>, sellerId);
+
+    let subscriptionValidUntilMs = 0;
+    let subscriptionPlanLabel = clean.subscriptionPlanLabel;
+    if (clean.subscriptionStatus === 'active') {
+      if (input.validityDays !== null) {
+        const rawDays = Math.round(Number(input.validityDays));
+        if (!Number.isFinite(rawDays) || rawDays < 1 || rawDays > 730) {
+          throw new Error('Enter validity days between 1 and 730 for an active seller.');
+        }
+        subscriptionValidUntilMs = Date.now() + rawDays * DAY_MS;
+        if (!subscriptionPlanLabel) {
+          subscriptionPlanLabel = `${rawDays} Days Owner Updated`.slice(0, VALIDATION.PLAN_LABEL_MAX);
+        }
+      } else if (existing.subscriptionValidUntilMs > Date.now()) {
+        subscriptionValidUntilMs = existing.subscriptionValidUntilMs;
+      } else {
+        throw new Error('Enter validity days (1–730) to activate an expired seller.');
+      }
+    } else if (clean.subscriptionStatus === 'suspended' && !subscriptionPlanLabel) {
+      subscriptionPlanLabel = 'Suspended by Owner';
+    } else if (clean.subscriptionStatus === 'inactive' && !subscriptionPlanLabel) {
+      subscriptionPlanLabel = 'Expired';
+    }
+
+    const oldNormalizedUpi = normalizeUpiId(existing.upiId);
+    const upiChanged = clean.upiId !== oldNormalizedUpi;
+
+    const batch = writeBatch(db);
+    if (upiChanged && clean.upiId) {
+      const avail = await checkUpiIdAvailability(clean.upiId, sellerId);
+      if (!avail.available) {
+        throw new Error('This UPI ID is already registered to another BiAp Sound account.');
+      }
+      const newKey = toUpiRegistryKey(clean.upiId);
+      const newUpiRef = doc(db, 'upiRegistry', newKey);
+      if (avail.ownedBySelf) {
+        batch.update(newUpiRef, {
+          shopName: clean.shopName,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(newUpiRef, {
+          upiId: clean.upiId,
+          ownerUid: sellerId,
+          shopName: clean.shopName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (oldNormalizedUpi) {
+        const oldKey = toUpiRegistryKey(oldNormalizedUpi);
+        if (oldKey !== newKey) {
+          const oldSnap = await getDoc(doc(db, 'upiRegistry', oldKey));
+          if (oldSnap.exists() && (oldSnap.data() as { ownerUid?: string }).ownerUid === sellerId) {
+            batch.delete(doc(db, 'upiRegistry', oldKey));
+          }
+        }
+      }
+    } else if (upiChanged && !clean.upiId && oldNormalizedUpi) {
+      const oldKey = toUpiRegistryKey(oldNormalizedUpi);
+      const oldSnap = await getDoc(doc(db, 'upiRegistry', oldKey));
+      if (oldSnap.exists() && (oldSnap.data() as { ownerUid?: string }).ownerUid === sellerId) {
+        batch.delete(doc(db, 'upiRegistry', oldKey));
+      }
+    } else if (clean.upiId) {
+      const key = toUpiRegistryKey(clean.upiId);
+      const regRef = doc(db, 'upiRegistry', key);
+      const regSnap = await getDoc(regRef);
+      if (!regSnap.exists()) {
+        batch.set(regRef, {
+          upiId: clean.upiId,
+          ownerUid: sellerId,
+          shopName: clean.shopName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else if (
+        (regSnap.data() as { ownerUid?: string }).ownerUid === sellerId &&
+        clean.shopName !== existing.shopName
+      ) {
+        batch.update(regRef, {
+          shopName: clean.shopName,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const accountDeleted = Boolean(input.accountDeleted);
+    const nextDeletedAtMs = accountDeleted
+      ? existing.accountDeleted && existing.deletedAtMs
+        ? existing.deletedAtMs
+        : Date.now()
+      : 0;
+
+    const nextSubStatus = accountDeleted ? 'inactive' : clean.subscriptionStatus;
+    const nextValidUntilMs = accountDeleted ? 0 : subscriptionValidUntilMs;
+    const nextPlanLabel = accountDeleted
+      ? subscriptionPlanLabel || 'Removed / Inactive'
+      : subscriptionPlanLabel;
+
+    batch.update(merchantRef, {
+      sellerEmail: clean.sellerEmail,
+      shopName: clean.shopName,
+      mobileNumber: clean.mobileNumber,
+      upiId: clean.upiId,
+      simSlotFilter: clean.simSlotFilter,
+      accountLast4: clean.accountLast4,
+      accountDeleted,
+      deletedAtMs: nextDeletedAtMs,
+      registrationComplete: clean.registrationComplete,
+      language: clean.language,
+      subscriptionStatus: nextSubStatus,
+      subscriptionValidUntilMs: nextValidUntilMs,
+      subscriptionPlanLabel: nextPlanLabel,
+      updatedAt: serverTimestamp(),
+    });
+
+    const stateRef = doc(db, 'merchants', sellerId, 'counterState', 'live');
+    const stateSnap = await getDoc(stateRef);
+    if (stateSnap.exists()) {
+      batch.update(stateRef, {
+        shopName: clean.shopName,
+        upiId: clean.upiId,
+        currency: existing.currency,
+        language: clean.language,
+        subscriptionStatus: nextSubStatus,
+        subscriptionValidUntilMs: nextValidUntilMs,
+        subscriptionPlanLabel: nextPlanLabel,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(
+        stateRef,
+        buildCounterStateWritePayload(sellerId, {
+          ...existing,
+          shopName: clean.shopName,
+          upiId: clean.upiId,
+          language: clean.language,
+          subscriptionStatus: nextSubStatus,
+          subscriptionValidUntilMs: nextValidUntilMs,
+          subscriptionPlanLabel: nextPlanLabel,
+        })
+      );
+    }
+
+    await batch.commit();
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('no longer exists') ||
+        error.message.includes('already registered'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function ownerDeleteSeller(sellerId: string, upiId?: string): Promise<void> {
+  if (!SAFE_DOC_ID_REGEX.test(sellerId)) {
+    throw new Error('Invalid seller ID.');
+  }
+  const path = `merchants/${sellerId}`;
+  const merchantRef = doc(db, 'merchants', sellerId);
+
+  try {
+    const existingSnap = await getDoc(merchantRef);
+    const existing = existingSnap.exists()
+      ? normalizeProfile(existingSnap.data() as Partial<MerchantProfile>, sellerId)
+      : null;
+
+    if (existing && isOwnerEmail(existing.sellerEmail)) {
+      throw new Error('The BiAp Sound owner account cannot be removed.');
+    }
+
+    const batch = writeBatch(db);
+
+    // Clean up linked counter devices
+    try {
+      const devicesSnap = await getDocs(collection(db, 'merchants', sellerId, 'counterDevices'));
+      devicesSnap.docs.forEach((d) => batch.delete(d.ref));
+    } catch {
+      // Ignore if subcollection is empty or inaccessible
+    }
+
+    // Clean up counterState/live mirror
+    const stateRef = doc(db, 'merchants', sellerId, 'counterState', 'live');
+    const stateSnap = await getDoc(stateRef);
+    if (stateSnap.exists()) {
+      batch.delete(stateRef);
+    }
+
+    // Release UPI registry lock(s) owned by this seller
+    const upiCandidates = new Set<string>();
+    if (existing?.upiId) upiCandidates.add(normalizeUpiId(existing.upiId));
+    if (upiId) upiCandidates.add(normalizeUpiId(upiId));
+
+    for (const candidate of upiCandidates) {
+      if (!candidate || !VALIDATION.UPI_ID_REGEX.test(candidate)) continue;
+      const regRef = doc(db, 'upiRegistry', toUpiRegistryKey(candidate));
+      const regSnap = await getDoc(regRef);
+      if (regSnap.exists() && (regSnap.data() as { ownerUid?: string }).ownerUid === sellerId) {
+        batch.delete(regRef);
+      }
+    }
+
+    if (existingSnap.exists()) {
+      batch.delete(merchantRef);
+    }
+
+    await batch.commit();
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('owner account cannot be removed')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

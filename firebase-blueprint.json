@@ -35,6 +35,25 @@
           "maxLength": 100,
           "pattern": "^([a-zA-Z0-9._\\-]{2,64}@[a-zA-Z0-9.\\-]{2,32})?$"
         },
+        "simSlotFilter": {
+          "type": "string",
+          "description": "Assigned SIM slot (sim1 or sim2) for bank credit SMS detection. Single-SIM phones use sim1; 'all' retained only for legacy document compatibility.",
+          "enum": ["all", "sim1", "sim2"]
+        },
+        "accountLast4": {
+          "type": "string",
+          "description": "Optional last 4 digits of the bank account linked to the registered UPI ID (strictly owner-private PII).",
+          "maxLength": 4,
+          "pattern": "^([0-9]{4})?$"
+        },
+        "accountDeleted": {
+          "type": "boolean",
+          "description": "True when the user has soft-deleted/removed their profile (shown as inactive in the owner console)."
+        },
+        "deletedAtMs": {
+          "type": "number",
+          "description": "UTC epoch timestamp in milliseconds when the profile was soft-deleted, or 0 when active."
+        },
         "registrationComplete": {
           "type": "boolean",
           "description": "Whether the seller has completed registration with mobile number and UPI ID."
@@ -498,6 +517,10 @@
         "announced": {
           "type": "boolean",
           "description": "Whether the voice alert has been spoken on a counter speaker."
+        },
+        "receivedAtMs": {
+          "type": "number",
+          "description": "Optional UTC epoch ms when the payment SMS was actually received on the device."
         },
         "createdAt": {
           "type": "string",

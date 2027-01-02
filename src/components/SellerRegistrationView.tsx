@@ -18,11 +18,12 @@ import {
   VALIDATION,
   VOICE_LANGUAGES,
   type MerchantProfile,
+  type SimSlotFilter,
   type VoiceLanguageCode,
 } from '../types';
 import { voiceEngine } from '../lib/voiceEngine';
 import { checkUpiIdAvailability } from '../lib/merchantService';
-import { verifyReceivedSms } from '../lib/upiSmsParser';
+import { matchesAccountLast4, verifyReceivedSms } from '../lib/upiSmsParser';
 import {
   addNativePaymentListener,
   drainPendingNativePayments,
@@ -46,6 +47,8 @@ interface SellerRegistrationViewProps {
     mobileNumber: string;
     upiId: string;
     language: VoiceLanguageCode;
+    simSlotFilter: SimSlotFilter;
+    accountLast4: string;
   }) => Promise<void>;
   onLinkCounterPhone: (code: string, deviceLabel: string) => Promise<void>;
   onSignOut: () => Promise<void>;
@@ -72,6 +75,12 @@ export function SellerRegistrationView({
   const [step, setStep] = useState<'details' | 'verify'>('details');
   const [mobileNumber, setMobileNumber] = useState(profile.mobileNumber || '');
   const [upiId, setUpiId] = useState((profile.upiId || '').toLowerCase());
+  const [simSlotFilter, setSimSlotFilter] = useState<SimSlotFilter>(
+    profile.simSlotFilter === 'sim2' ? 'sim2' : 'sim1'
+  );
+  const isSingleSimPhone = nativeStatus.activeSimCount === 1;
+  const isAccountLast4Required = !isSingleSimPhone;
+  const [accountLast4, setAccountLast4] = useState(profile.accountLast4 || '');
   const [shopName, setShopName] = useState(profile.shopName || '');
   const [language, setLanguage] = useState<VoiceLanguageCode>(profile.language || 'en-IN');
 
@@ -110,6 +119,10 @@ export function SellerRegistrationView({
 
   const trimmedUpi = upiId.trim().toLowerCase();
   const isUpiValid = trimmedUpi.length > 0 && VALIDATION.UPI_ID_REGEX.test(trimmedUpi);
+  const cleanAccountLast4 = accountLast4.replace(/\D/g, '').slice(0, 4);
+  const isAccountLast4Valid = isAccountLast4Required
+    ? cleanAccountLast4.length === 4
+    : cleanAccountLast4 === '' || cleanAccountLast4.length === 4;
   const resolvedShopName = shopName.trim() || trimmedUpi.split('@')[0] || 'My Shop';
 
   // Standard shop UPI QR preview for Step 1
@@ -239,6 +252,8 @@ export function SellerRegistrationView({
           mobileNumber: normalizedMobile,
           upiId: trimmedUpi,
           language,
+          simSlotFilter,
+          accountLast4: cleanAccountLast4,
         });
       } catch (err) {
         submittingRef.current = false;
@@ -255,6 +270,8 @@ export function SellerRegistrationView({
       resolvedShopName,
       normalizedMobile,
       trimmedUpi,
+      simSlotFilter,
+      cleanAccountLast4,
     ]
   );
 
@@ -273,6 +290,8 @@ export function SellerRegistrationView({
       minAlertAmount: 1,
       allowUpiApps: true,
       allowBankSms: true,
+      simSlotFilter,
+      accountLast4: cleanAccountLast4,
     });
 
     const handleNativeDetected = (item: NativeDetectedPayment) => {
@@ -310,7 +329,16 @@ export function SellerRegistrationView({
       removeListener();
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [setupMode, step, verifiedInfo, language, verifyCode, finalizeRegistration]);
+  }, [
+    setupMode,
+    step,
+    verifiedInfo,
+    language,
+    simSlotFilter,
+    cleanAccountLast4,
+    verifyCode,
+    finalizeRegistration,
+  ]);
 
   const smsVerification = useMemo(() => {
     if (!smsText.trim()) return null;
@@ -322,8 +350,15 @@ export function SellerRegistrationView({
         reason: `This SMS is for ₹${result.payment.amount}, not the ₹1 verification payment.`,
       };
     }
+    const acctCheck = matchesAccountLast4(smsText, cleanAccountLast4);
+    if (!acctCheck.ok) {
+      return {
+        status: 'rejected' as const,
+        reason: `Account mismatch — SMS is for A/c ••${acctCheck.foundSuffix}, not ••${cleanAccountLast4}.`,
+      };
+    }
     return result;
-  }, [smsText]);
+  }, [smsText, cleanAccountLast4]);
 
   const handlePickSimNumber = async () => {
     setError(null);
@@ -393,6 +428,15 @@ export function SellerRegistrationView({
       return;
     }
 
+    if (!isAccountLast4Valid) {
+      setError(
+        isAccountLast4Required
+          ? 'Enter the last 4 digits of your bank account number for your dual-SIM phone.'
+          : 'Enter all 4 digits of your bank account number, or leave it blank.'
+      );
+      return;
+    }
+
     setCheckingUpi(true);
     try {
       const availability = await checkUpiIdAvailability(trimmedUpi, profile.ownerId);
@@ -445,6 +489,13 @@ export function SellerRegistrationView({
     }
     if (Math.abs(result.payment.amount - 1) > 0.01) {
       setError(`Expected a ₹1 credit SMS, but this message shows ₹${result.payment.amount}.`);
+      return;
+    }
+    const acctCheck = matchesAccountLast4(raw, cleanAccountLast4);
+    if (!acctCheck.ok) {
+      setError(
+        `Account mismatch — this SMS is for A/c ••${acctCheck.foundSuffix}, not your entered account ••${cleanAccountLast4}.`
+      );
       return;
     }
 
@@ -747,6 +798,76 @@ export function SellerRegistrationView({
                     </div>
                   </div>
 
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                    <div>
+                      <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                        SIM Slot for Bank SMS
+                      </span>
+                      {isSingleSimPhone ? (
+                        <div className="px-3.5 py-2.5 text-xs font-semibold text-slate-800 bg-slate-100 border border-slate-200 rounded-xl min-h-[44px] flex items-center">
+                          SIM 1 (Single-SIM phone)
+                        </div>
+                      ) : (
+                        <div
+                          role="radiogroup"
+                          aria-label="SIM slot for bank credit SMS"
+                          className="grid grid-cols-2 gap-1.5"
+                        >
+                          {(
+                            [
+                              { id: 'sim1', label: 'SIM 1' },
+                              { id: 'sim2', label: 'SIM 2' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={simSlotFilter === opt.id}
+                              onClick={() => setSimSlotFilter(opt.id)}
+                              className={`px-2 py-2.5 text-xs font-semibold rounded-xl border transition-colors whitespace-nowrap cursor-pointer min-h-[44px] ${
+                                simSlotFilter === opt.id
+                                  ? 'bg-slate-900 text-white border-slate-900'
+                                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="reg-account-last4"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        {isAccountLast4Required
+                          ? 'Bank A/c Last 4 Digits *'
+                          : 'Bank A/c Last 4 Digits (optional)'}
+                      </label>
+                      <input
+                        id="reg-account-last4"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={4}
+                        aria-required={isAccountLast4Required}
+                        value={accountLast4}
+                        onChange={(e) =>
+                          setAccountLast4(e.target.value.replace(/\D/g, '').slice(0, 4))
+                        }
+                        placeholder="e.g. 4821"
+                        className="w-full px-3.5 py-2.5 font-mono tabular-nums tracking-[0.2em] text-sm text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-emerald-600 min-h-[44px]"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-500 -mt-2 leading-relaxed">
+                    {isSingleSimPhone
+                      ? 'Single-SIM phone detected — using SIM 1 automatically. Add bank account last 4 digits if needed.'
+                      : 'Each UPI ID maps to one SIM slot (SIM 1 or SIM 2). Bank account last 4 digits are required on dual-SIM phones to ignore SMS from another bank account.'}
+                  </p>
+
                   <div>
                     <label htmlFor="reg-shop-name" className="block text-xs font-medium text-slate-700 mb-1.5">
                       Shop Name (shown on QR)
@@ -842,6 +963,14 @@ export function SellerRegistrationView({
                   {normalizedMobile}
                 </p>
               )}
+              <p className="font-mono text-[11px] text-emerald-300 mt-1.5">
+                {[
+                  simSlotFilter === 'sim2' ? 'SIM 2' : 'SIM 1',
+                  cleanAccountLast4.length === 4 ? `A/c ••${cleanAccountLast4}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
             </section>
           </div>
         ) : (

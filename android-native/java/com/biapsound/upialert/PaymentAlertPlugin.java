@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.net.Uri;
@@ -17,6 +18,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.provider.Telephony;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.text.TextUtils;
@@ -43,7 +45,11 @@ import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * Capacitor bridge plugin exposing:
@@ -58,6 +64,10 @@ import java.util.List;
         @Permission(
             alias = "sms",
             strings = { Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS }
+        ),
+        @Permission(
+            alias = "phoneState",
+            strings = { Manifest.permission.READ_PHONE_STATE }
         ),
         @Permission(
             alias = "notifications",
@@ -361,6 +371,13 @@ public class PaymentAlertPlugin extends Plugin {
         ret.put("enabled", prefs.getBoolean(PaymentNotificationListenerService.KEY_ENABLED, true));
         ret.put("allowUpiApps", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_UPI_APPS, true));
         ret.put("allowBankSms", prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true));
+        ret.put("simSlotFilter", PaymentNotificationListenerService.normalizeSimSlotFilter(
+            prefs.getString(PaymentNotificationListenerService.KEY_SIM_SLOT_FILTER, "sim1")
+        ));
+        ret.put("activeSimCount", PaymentNotificationListenerService.getActiveSimCount(ctx));
+        ret.put("accountLast4", PaymentNotificationListenerService.normalizeAccountLast4(
+            prefs.getString(PaymentNotificationListenerService.KEY_ACCOUNT_LAST4, "")
+        ));
         ret.put("pendingCount", pendingCount);
         ret.put("batteryOptimizationIgnored", isIgnoringBatteryOptimizationsInternal(ctx));
         ret.put("counterServiceRunning", CounterSpeakerForegroundService.isRunning());
@@ -549,6 +566,11 @@ public class PaymentAlertPlugin extends Plugin {
             );
             CounterSpeakerForegroundService.clearStoredCredentials(prefs);
             CounterSpeakerForegroundService.clearSessionState();
+            // Restore owner alert source toggles so switching back from Counter Phone never leaves bank SMS silenced
+            prefs.edit()
+                .putBoolean(PaymentNotificationListenerService.KEY_ALLOW_UPI_APPS, true)
+                .putBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true)
+                .apply();
             try {
                 Intent svcIntent = new Intent(ctx, CounterSpeakerForegroundService.class);
                 ctx.stopService(svcIntent);
@@ -621,6 +643,10 @@ public class PaymentAlertPlugin extends Plugin {
     @PluginMethod
     public void requestSmsPermission(PluginCall call) {
         if (getPermissionState("sms") == PermissionState.GRANTED || isSmsReceivePermissionGranted(getContext())) {
+            if (!isReadPhoneStatePermissionGranted(getContext())) {
+                requestPermissionForAlias("phoneState", call, "phoneStatePermissionCallback");
+                return;
+            }
             JSObject ret = new JSObject();
             ret.put("granted", true);
             call.resolve(ret);
@@ -634,9 +660,33 @@ public class PaymentAlertPlugin extends Plugin {
         boolean granted =
             getPermissionState("sms") == PermissionState.GRANTED ||
             isSmsReceivePermissionGranted(getContext());
+        if (granted && !isReadPhoneStatePermissionGranted(getContext())) {
+            requestPermissionForAlias("phoneState", call, "phoneStatePermissionCallback");
+            return;
+        }
         JSObject ret = new JSObject();
         ret.put("granted", granted);
         call.resolve(ret);
+    }
+
+    @PermissionCallback
+    private void phoneStatePermissionCallback(PluginCall call) {
+        // Declining READ_PHONE_STATE must never block SMS reading
+        boolean smsGranted =
+            getPermissionState("sms") == PermissionState.GRANTED ||
+            isSmsReceivePermissionGranted(getContext());
+        JSObject ret = new JSObject();
+        ret.put("granted", smsGranted);
+        ret.put("phoneStateGranted", isReadPhoneStatePermissionGranted(getContext()));
+        call.resolve(ret);
+    }
+
+    private boolean isReadPhoneStatePermissionGranted(Context context) {
+        if (context == null) return false;
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED;
     }
 
     @PluginMethod
@@ -676,6 +726,197 @@ public class PaymentAlertPlugin extends Plugin {
             context,
             Manifest.permission.RECEIVE_SMS
         ) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean isReadSmsPermissionGranted(Context context) {
+        if (context == null) return false;
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_SMS
+        ) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * Reads strictly today's incoming bank/UPI credit SMS messages from the Android inbox.
+     * Personal numbers, OTPs, debits, and promotional SMS are strictly filtered out on-device
+     * and never returned to the WebView.
+     */
+    @PluginMethod
+    public void readTodayCreditSms(PluginCall call) {
+        Context ctx = getContext();
+        JSObject empty = new JSObject();
+        empty.put("permissionGranted", false);
+        empty.put("scannedCount", 0);
+        empty.put("matchedCount", 0);
+        empty.put("payments", new JSArray());
+
+        if (ctx == null || !isReadSmsPermissionGranted(ctx)) {
+            call.resolve(empty);
+            return;
+        }
+
+        Calendar cal = Calendar.getInstance();
+        cal.set(Calendar.HOUR_OF_DAY, 0);
+        cal.set(Calendar.MINUTE, 0);
+        cal.set(Calendar.SECOND, 0);
+        cal.set(Calendar.MILLISECOND, 0);
+        long todayStartMs = cal.getTimeInMillis();
+
+        JSArray results = new JSArray();
+        int scannedCount = 0;
+        int matchedCount = 0;
+        Cursor cursor = null;
+
+        SharedPreferences prefs = ctx.getSharedPreferences(
+            PaymentNotificationListenerService.PREFS_NAME,
+            Context.MODE_PRIVATE
+        );
+        Map<Integer, String> subIdToSlot = new HashMap<>();
+
+        try {
+            String selection = Telephony.Sms.DATE + " >= ?";
+            String[] selectionArgs = new String[] { String.valueOf(todayStartMs) };
+            String sortOrder = Telephony.Sms.DATE + " ASC";
+
+            try {
+                String[] projectionWithSub = new String[] {
+                    Telephony.Sms._ID,
+                    Telephony.Sms.ADDRESS,
+                    Telephony.Sms.BODY,
+                    Telephony.Sms.DATE,
+                    "sub_id"
+                };
+                cursor = ctx.getContentResolver().query(
+                    Telephony.Sms.Inbox.CONTENT_URI,
+                    projectionWithSub,
+                    selection,
+                    selectionArgs,
+                    sortOrder
+                );
+            } catch (Exception ignored) {
+                String[] projectionBase = new String[] {
+                    Telephony.Sms._ID,
+                    Telephony.Sms.ADDRESS,
+                    Telephony.Sms.BODY,
+                    Telephony.Sms.DATE
+                };
+                cursor = ctx.getContentResolver().query(
+                    Telephony.Sms.Inbox.CONTENT_URI,
+                    projectionBase,
+                    selection,
+                    selectionArgs,
+                    sortOrder
+                );
+            }
+
+            if (cursor != null) {
+                int idxAddr = cursor.getColumnIndex(Telephony.Sms.ADDRESS);
+                int idxBody = cursor.getColumnIndex(Telephony.Sms.BODY);
+                int idxDate = cursor.getColumnIndex(Telephony.Sms.DATE);
+                int idxSubId = cursor.getColumnIndex("sub_id");
+
+                while (cursor.moveToNext() && scannedCount < 500) {
+                    scannedCount++;
+                    String address = idxAddr >= 0 ? cursor.getString(idxAddr) : "";
+                    String body = idxBody >= 0 ? cursor.getString(idxBody) : "";
+                    long smsDateMs = idxDate >= 0 ? cursor.getLong(idxDate) : System.currentTimeMillis();
+
+                    if (body == null || body.trim().isEmpty()) continue;
+
+                    PaymentNotificationParser.ParseOutcome outcome =
+                        PaymentNotificationParser.parseWithReason(
+                            "sms_inbox",
+                            address != null ? address : "",
+                            "",
+                            body,
+                            false,
+                            true
+                        );
+
+                    if (outcome == null || outcome.payment == null) continue;
+
+                    String detectedSimSlot = "";
+                    if (idxSubId >= 0 && !cursor.isNull(idxSubId)) {
+                        int subId = cursor.getInt(idxSubId);
+                        if (subId >= 0) {
+                            if (subIdToSlot.containsKey(subId)) {
+                                detectedSimSlot = subIdToSlot.get(subId);
+                            } else {
+                                detectedSimSlot = PaymentNotificationListenerService.detectSimSlotFromSubId(ctx, subId);
+                                subIdToSlot.put(subId, detectedSimSlot);
+                            }
+                        }
+                    }
+
+                    String filterReason = PaymentNotificationListenerService.matchesSimAndAccountFilter(
+                        ctx,
+                        prefs,
+                        detectedSimSlot,
+                        body,
+                        "bank_sms"
+                    );
+                    if (filterReason != null) {
+                        continue;
+                    }
+
+                    PaymentNotificationParser.ParsedPayment parsed = outcome.payment;
+                    String refId = (parsed.referenceId != null && !parsed.referenceId.trim().isEmpty())
+                        ? parsed.referenceId.trim()
+                        : buildDeterministicSmsRef(parsed.amount, address, smsDateMs);
+
+                    JSObject item = new JSObject();
+                    item.put("amount", parsed.amount);
+                    item.put("provider", parsed.provider != null ? parsed.provider : "Bank UPI SMS");
+                    item.put("payerName", parsed.payerName != null ? parsed.payerName : "");
+                    item.put("referenceId", refId);
+                    item.put("sourceType", "bank_sms");
+                    item.put("rawText", body.length() > 140 ? body.substring(0, 140) : body);
+                    item.put("timestamp", smsDateMs);
+                    item.put("alreadySpoken", true);
+                    if (detectedSimSlot != null && !detectedSimSlot.isEmpty()) {
+                        item.put("simSlot", detectedSimSlot);
+                    }
+                    results.put(item);
+                    matchedCount++;
+                }
+            }
+        } catch (Exception e) {
+            JSObject errRet = new JSObject();
+            errRet.put("permissionGranted", true);
+            errRet.put("scannedCount", scannedCount);
+            errRet.put("matchedCount", matchedCount);
+            errRet.put("payments", results);
+            errRet.put("error", e.getMessage() != null ? e.getMessage() : "Unable to read SMS inbox");
+            call.resolve(errRet);
+            return;
+        } finally {
+            if (cursor != null) {
+                try {
+                    cursor.close();
+                } catch (Exception ignored) {
+                    // Ignore close error
+                }
+            }
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("permissionGranted", true);
+        ret.put("scannedCount", scannedCount);
+        ret.put("matchedCount", matchedCount);
+        ret.put("payments", results);
+        call.resolve(ret);
+    }
+
+    private String buildDeterministicSmsRef(double amount, String sender, long smsDateMs) {
+        String raw = String.format(
+            Locale.ROOT,
+            "%.2f|%s|%d",
+            amount,
+            sender != null ? sender.trim().toUpperCase(Locale.ROOT) : "",
+            smsDateMs
+        );
+        int hash = raw.hashCode() & 0x7fffffff;
+        return String.format(Locale.ROOT, "SMS_%d_%08X", smsDateMs, hash);
     }
 
     @PluginMethod
@@ -750,6 +991,18 @@ public class PaymentAlertPlugin extends Plugin {
             Double validObj = call.getDouble("validUntilMs", 0.0d);
             long validMs = validObj != null ? Math.max(0L, validObj.longValue()) : 0L;
             editor.putLong(PaymentNotificationListenerService.KEY_VALID_UNTIL_MS, validMs);
+        }
+        if (call.hasOption("simSlotFilter")) {
+            String simFilter = PaymentNotificationListenerService.normalizeSimSlotFilter(
+                call.getString("simSlotFilter", "sim1")
+            );
+            editor.putString(PaymentNotificationListenerService.KEY_SIM_SLOT_FILTER, simFilter);
+        }
+        if (call.hasOption("accountLast4")) {
+            String last4 = PaymentNotificationListenerService.normalizeAccountLast4(
+                call.getString("accountLast4", "")
+            );
+            editor.putString(PaymentNotificationListenerService.KEY_ACCOUNT_LAST4, last4);
         }
 
         editor.apply();
@@ -828,11 +1081,20 @@ public class PaymentAlertPlugin extends Plugin {
         boolean hasSmsPerm = isSmsReceivePermissionGranted(ctx);
         boolean allowBankSms = prefs.getBoolean(PaymentNotificationListenerService.KEY_ALLOW_BANK_SMS, true);
         String validityBlockReason = PaymentNotificationListenerService.getValidityBlockReason(prefs);
+        int activeSimCount = PaymentNotificationListenerService.getActiveSimCount(appCtx);
+        String simSlotFilter = PaymentNotificationListenerService.normalizeSimSlotFilter(
+            prefs.getString(PaymentNotificationListenerService.KEY_SIM_SLOT_FILTER, "sim1")
+        );
+        String accountLast4 = PaymentNotificationListenerService.normalizeAccountLast4(
+            prefs.getString(PaymentNotificationListenerService.KEY_ACCOUNT_LAST4, "")
+        );
+        float minAlertAmount = prefs.getFloat(PaymentNotificationListenerService.KEY_MIN_AMOUNT, 1.0f);
 
         // Run a realistic Indian Bank credit SMS (with an anti-fraud OTP footer) through the EXACT
         // same PaymentNotificationParser + PaymentVoiceAnnouncer sound engine used by SmsPaymentBroadcastReceiver
         String sampleSender = "AD-HDFCBK-S";
-        String sampleBody = "Rs.250.00 credited to A/c XX4821 on 01-01-27 by UPI from ANANYA via Google Pay Ref No 436512894501. Never share OTP/PIN.";
+        String sampleSuffix = accountLast4.length() == 4 ? accountLast4 : "4821";
+        String sampleBody = "Rs.250.00 credited to A/c XX" + sampleSuffix + " on 01-01-27 by UPI from ANANYA via Google Pay Ref No 436512894501. Never share OTP/PIN.";
         PaymentNotificationParser.ParseOutcome parseOutcome = PaymentNotificationParser.parseWithReason(
             "sms_broadcast",
             sampleSender,
@@ -881,6 +1143,10 @@ public class PaymentAlertPlugin extends Plugin {
             ret.put("lastSmsEvent", SmsPaymentBroadcastReceiver.getLastSmsEvent(appCtx));
             ret.put("lastReaderEvent", PaymentNotificationListenerService.getLastReaderEvent(appCtx));
             ret.put("lastTtsEvent", PaymentVoiceAnnouncer.getLastTtsEvent(appCtx));
+            ret.put("activeSimCount", activeSimCount);
+            ret.put("simSlotFilter", simSlotFilter);
+            ret.put("accountLast4", accountLast4);
+            ret.put("minAlertAmount", minAlertAmount);
             call.resolve(ret);
         });
     }

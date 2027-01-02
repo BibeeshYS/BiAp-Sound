@@ -1,4 +1,4 @@
-import type { VoiceLanguageCode } from '../types';
+import type { SimSlotFilter, VoiceLanguageCode } from '../types';
 
 export interface NativeAlertStatus {
   isNativeAndroid: boolean;
@@ -21,6 +21,7 @@ export interface NativeAlertStatus {
   pendingCount: number;
   batteryOptimizationIgnored?: boolean;
   counterServiceRunning?: boolean;
+  activeSimCount?: number;
 }
 
 export interface NativeCounterServiceConfig {
@@ -66,6 +67,8 @@ export interface NativeAlertConfig {
   allowBankSms?: boolean;
   prepaidEnforced?: boolean;
   validUntilMs?: number;
+  simSlotFilter?: SimSlotFilter;
+  accountLast4?: string;
 }
 
 export interface NativeAuthCallbackPayload {
@@ -91,6 +94,10 @@ export interface NativeVoiceTestResult {
   lastSmsEvent?: string;
   lastReaderEvent?: string;
   lastTtsEvent?: string;
+  activeSimCount?: number;
+  simSlotFilter?: string;
+  accountLast4?: string;
+  minAlertAmount?: number;
 }
 
 export interface NativeSpeakOptions {
@@ -121,6 +128,13 @@ interface PaymentAlertCapacitorPlugin {
   pickSimPhoneNumber: () => Promise<{ phoneNumber: string; cancelled: boolean }>;
   updateConfig: (config: NativeAlertConfig) => Promise<void>;
   drainPendingPayments: () => Promise<{ payments: NativeDetectedPayment[] }>;
+  readTodayCreditSms?: () => Promise<{
+    permissionGranted: boolean;
+    scannedCount: number;
+    matchedCount: number;
+    payments: NativeDetectedPayment[];
+    error?: string;
+  }>;
   testNativeVoice: () => Promise<NativeVoiceTestResult>;
   speakPayment?: (options: NativeSpeakOptions) => Promise<{
     ok: boolean;
@@ -285,6 +299,48 @@ export async function drainPendingNativePayments(): Promise<NativeDetectedPaymen
   }
 }
 
+export interface TodaySmsScanResult {
+  supported: boolean;
+  permissionGranted: boolean;
+  scannedCount: number;
+  matchedCount: number;
+  payments: NativeDetectedPayment[];
+  error?: string;
+}
+
+export async function scanTodayCreditSms(): Promise<TodaySmsScanResult> {
+  const plugin = getPlugin();
+  if (!plugin?.readTodayCreditSms) {
+    return {
+      supported: false,
+      permissionGranted: false,
+      scannedCount: 0,
+      matchedCount: 0,
+      payments: [],
+    };
+  }
+  try {
+    const res = await plugin.readTodayCreditSms();
+    return {
+      supported: true,
+      permissionGranted: Boolean(res?.permissionGranted),
+      scannedCount: typeof res?.scannedCount === 'number' ? res.scannedCount : 0,
+      matchedCount: typeof res?.matchedCount === 'number' ? res.matchedCount : 0,
+      payments: Array.isArray(res?.payments) ? res.payments : [],
+      error: res?.error,
+    };
+  } catch (err) {
+    return {
+      supported: true,
+      permissionGranted: false,
+      scannedCount: 0,
+      matchedCount: 0,
+      payments: [],
+      error: err instanceof Error ? err.message : 'Unable to scan today’s SMS.',
+    };
+  }
+}
+
 export async function testNativeBackgroundVoice(): Promise<NativeVoiceTestResult | null> {
   const plugin = getPlugin();
   if (!plugin) return null;
@@ -308,6 +364,10 @@ export async function testNativeBackgroundVoice(): Promise<NativeVoiceTestResult
       lastSmsEvent: res?.lastSmsEvent || '',
       lastReaderEvent: res?.lastReaderEvent || '',
       lastTtsEvent: res?.lastTtsEvent || '',
+      activeSimCount: typeof res?.activeSimCount === 'number' ? res.activeSimCount : undefined,
+      simSlotFilter: res?.simSlotFilter || '',
+      accountLast4: res?.accountLast4 || '',
+      minAlertAmount: typeof res?.minAlertAmount === 'number' ? res.minAlertAmount : undefined,
     };
   } catch {
     return {

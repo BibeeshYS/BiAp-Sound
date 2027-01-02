@@ -5,6 +5,7 @@ export const OWNER_ADMIN_EMAIL = 'bibeeshys@gmail.com';
 export const FREE_TRIAL_DAYS = 15;
 export const FREE_TRIAL_PLAN_LABEL = '15 Days Free Trial';
 export const EXPIRY_REMINDER_DAYS = 3;
+export const PAYMENT_RETENTION_DAYS = 3;
 export const DAY_MS = 86_400_000;
 export const APP_VERSION_CODE: number = Number(appVersionManifest.versionCode) || 1;
 export const APP_VERSION_NAME: string = String(appVersionManifest.versionName || '1.0.0');
@@ -38,12 +39,20 @@ export type RechargeRequestStatus = 'pending' | 'approved' | 'rejected';
 
 export type NavSection = 'counter' | 'transactions' | 'settings' | 'owner';
 
+export type SimSlotFilter = 'sim1' | 'sim2';
+
+export type SellerAccountState = 'inactive' | 'active-no-upi' | 'active-upi';
+
 export interface MerchantProfile {
   ownerId: string;
   sellerEmail: string;
   shopName: string;
   mobileNumber: string;
   upiId: string;
+  simSlotFilter?: SimSlotFilter;
+  accountLast4?: string;
+  accountDeleted?: boolean;
+  deletedAtMs?: number;
   registrationComplete: boolean;
   currency: CurrencyCode;
   language: VoiceLanguageCode;
@@ -192,6 +201,7 @@ export interface PaymentRecord {
   note: string;
   status: PaymentStatus;
   announced: boolean;
+  receivedAtMs?: number;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -205,6 +215,8 @@ export interface CreatePaymentInput {
   cardLast4: string;
   referenceId?: string;
   note: string;
+  receivedAtMs?: number;
+  announced?: boolean;
 }
 
 // Validation constants synchronized verbatim with firebase-blueprint.json & firestore.rules
@@ -220,6 +232,7 @@ export const VALIDATION = {
   PROVIDER_MAX: 40,
   PAYER_NAME_MAX: 60,
   CARD_LAST4_REGEX: /^([0-9]{4})?$/,
+  ACCOUNT_LAST4_REGEX: /^([0-9]{4})?$/,
   REFERENCE_ID_MIN: 4,
   REFERENCE_ID_MAX: 40,
   REFERENCE_ID_REGEX: /^[a-zA-Z0-9_-]+$/,
@@ -296,11 +309,20 @@ export function isAppVersionBlocked(
   return current < required;
 }
 
+export function getSellerAccountState(
+  profile: MerchantProfile | null | undefined
+): SellerAccountState {
+  if (!profile || profile.accountDeleted) return 'inactive';
+  const cleanUpi = normalizeUpiId(profile.upiId || '');
+  if (!cleanUpi || !VALIDATION.UPI_ID_REGEX.test(cleanUpi)) return 'active-no-upi';
+  return 'active-upi';
+}
+
 export function hasActiveValidity(
   profile: MerchantProfile | null | undefined,
   nowMs: number = Date.now()
 ): boolean {
-  if (!profile) return false;
+  if (!profile || profile.accountDeleted) return false;
   return (
     profile.subscriptionStatus === 'active' &&
     typeof profile.subscriptionValidUntilMs === 'number' &&
@@ -384,4 +406,45 @@ export function formatDateAndTime(ts?: Timestamp | null): string {
     minute: '2-digit',
     hour12: true,
   }).format(date);
+}
+
+/** Local midnight timestamp of the oldest retained day (keeps Today, Yesterday, and Day Before). */
+export function getPaymentRetentionCutoffMs(nowMs: number = Date.now()): number {
+  const d = new Date(nowMs);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime() - (PAYMENT_RETENTION_DAYS - 1) * DAY_MS;
+}
+
+/** Returns authoritative timestamp in ms for a payment (prefers SMS receivedAtMs when recorded). */
+export function getPaymentTimeMs(
+  payment: Pick<PaymentRecord, 'createdAt' | 'receivedAtMs'>,
+  fallbackMs: number = Date.now()
+): number {
+  if (
+    typeof payment.receivedAtMs === 'number' &&
+    Number.isFinite(payment.receivedAtMs) &&
+    payment.receivedAtMs > 0
+  ) {
+    return payment.receivedAtMs;
+  }
+  return payment.createdAt ? payment.createdAt.toMillis() : fallbackMs;
+}
+
+export function formatPaymentDateAndTime(
+  payment: Pick<PaymentRecord, 'createdAt' | 'receivedAtMs'>
+): string {
+  if (
+    typeof payment.receivedAtMs === 'number' &&
+    Number.isFinite(payment.receivedAtMs) &&
+    payment.receivedAtMs > 0
+  ) {
+    return new Intl.DateTimeFormat('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }).format(new Date(payment.receivedAtMs));
+  }
+  return formatDateAndTime(payment.createdAt);
 }

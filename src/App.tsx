@@ -22,10 +22,13 @@ import {
   deletePayment,
   ensureMerchantProfile,
   markPaymentAnnounced,
+  purgeExpiredPayments,
   recordPayment,
   refundPayment,
   subscribeToMerchantProfile,
   subscribeToPayments,
+  removeOwnUpiId,
+  softDeleteMerchantProfile,
   syncLegacyUpiAndCounterState,
   updateMerchantProfile,
   updatePaymentNote,
@@ -64,6 +67,7 @@ import {
   requestIgnoreBatteryOptimizations,
   requestNativeNotificationPermission,
   requestNativeSmsPermission,
+  scanTodayCreditSms,
   showAppValidityNotification,
   startNativeCounterService,
   stopNativeCounterService,
@@ -84,6 +88,7 @@ import {
   subscribeToSubscriptionConfig,
 } from './lib/subscriptionService';
 import { findAutoApprovableRechargeMatches } from './lib/utrAutoMatcher';
+import { matchesAccountLast4 } from './lib/upiSmsParser';
 import {
   APP_VERSION_CODE,
   APP_VERSION_NAME,
@@ -108,6 +113,7 @@ import {
   type PaymentRecord,
   type PrepaidPlanCode,
   type RechargeRequest,
+  type SimSlotFilter,
   type SubscriptionConfig,
   type VoiceLanguageCode,
 } from './types';
@@ -115,7 +121,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { SignInView } from './components/SignInView';
 import { SellerRegistrationView } from './components/SellerRegistrationView';
 import { SoundboxView } from './components/SoundboxView';
-import { TransactionsView } from './components/TransactionsView';
+import { TransactionsView, type SmsSyncStatus } from './components/TransactionsView';
 import { SettingsView } from './components/SettingsView';
 import { PrepaidRechargeView } from './components/PrepaidRechargeView';
 import { OwnerAdminView } from './components/OwnerAdminView';
@@ -272,6 +278,12 @@ function ConsoleApp() {
       return false;
     }
   });
+  const [smsSyncStatus, setSmsSyncStatus] = useState<SmsSyncStatus>({
+    syncing: false,
+    message: null,
+    needsPermission: false,
+    error: null,
+  });
 
   const isCounterDevice = Boolean(counterLink);
   const effectiveProfile: MerchantProfile | null =
@@ -331,6 +343,9 @@ function ConsoleApp() {
   const expiryPopupShownForUidRef = useRef<string | null>(null);
   const processedAutoApproveIdsRef = useRef<Set<string>>(new Set());
   const legacySyncedUidRef = useRef<string | null>(null);
+  const purgedDayKeyRef = useRef<string | null>(null);
+  const smsSyncedSessionKeyRef = useRef<string | null>(null);
+  const smsSyncInFlightRef = useRef<boolean>(false);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   useEffect(() => {
@@ -477,6 +492,10 @@ function ConsoleApp() {
         setActiveNav('counter');
         expiryPopupShownForUidRef.current = null;
         legacySyncedUidRef.current = null;
+        purgedDayKeyRef.current = null;
+        smsSyncedSessionKeyRef.current = null;
+        smsSyncInFlightRef.current = false;
+        setSmsSyncStatus({ syncing: false, message: null, needsPermission: false, error: null });
         processedAutoApproveIdsRef.current.clear();
         announcedIdsRef.current.clear();
         recentSpokenAmountsRef.current.clear();
@@ -868,6 +887,8 @@ function ConsoleApp() {
         !isOwner && subscriptionConfig.prepaidEnabled && effectiveProfile.registrationComplete
       ),
       validUntilMs: effectiveProfile.subscriptionValidUntilMs,
+      simSlotFilter: effectiveProfile.simSlotFilter === 'sim2' ? 'sim2' : 'sim1',
+      accountLast4: effectiveProfile.accountLast4 || '',
     });
   }, [authReady, counterLinkResolved, user, effectiveProfile, speakerEnabled, isPrepaidLocked, isVersionBlocked, isCounterDevice, isOwner, subscriptionConfig.prepaidEnabled]);
 
@@ -1016,6 +1037,14 @@ function ConsoleApp() {
       if (!uid || !profileRef.current?.registrationComplete || isPrepaidLockedRef.current) return;
       if (!Number.isFinite(detected.amount) || detected.amount <= 0) return;
 
+      if (
+        detected.sourceType === 'bank_sms' &&
+        detected.rawText &&
+        !matchesAccountLast4(detected.rawText, profileRef.current.accountLast4).ok
+      ) {
+        return;
+      }
+
       const cleanRef = (detected.referenceId || `AUTO${detected.timestamp || Date.now()}`)
         .replace(/[^a-zA-Z0-9_-]/g, '')
         .slice(0, VALIDATION.REFERENCE_ID_MAX);
@@ -1047,6 +1076,11 @@ function ConsoleApp() {
             detected.sourceType === 'bank_sms'
               ? 'Auto-verified from bank SMS notification'
               : 'Auto-verified from UPI app notification',
+          receivedAtMs:
+            typeof detected.timestamp === 'number' && detected.timestamp > 0
+              ? detected.timestamp
+              : undefined,
+          announced: Boolean(detected.alreadySpoken),
         });
       } catch {
         suppressWebVoiceRefsRef.current.delete(cleanRef);
@@ -1054,6 +1088,151 @@ function ConsoleApp() {
     },
     [uid]
   );
+
+  // Enforce 3-day payment history retention in Firestore (runs once per session / calendar day for owner)
+  const localTodayKey = (() => {
+    const d = new Date(nowMs);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  })();
+
+  useEffect(() => {
+    if (!authReady || !uid || isCounterDevice || !effectiveProfile?.registrationComplete || loadingPayments) {
+      return;
+    }
+    const key = `${uid}_${localTodayKey}`;
+    if (purgedDayKeyRef.current === key) return;
+    purgedDayKeyRef.current = key;
+
+    void purgeExpiredPayments(uid).catch(() => {
+      // Allow retry on next session/day if offline
+      if (purgedDayKeyRef.current === key) {
+        purgedDayKeyRef.current = null;
+      }
+    });
+  }, [authReady, uid, isCounterDevice, effectiveProfile?.registrationComplete, loadingPayments, localTodayKey]);
+
+  // Read all today's verified bank credit SMS from Android inbox on relogin / new day and update history silently
+  const syncTodayCreditSms = useCallback(async () => {
+    if (!uid || isCounterDevice || !profileRef.current?.registrationComplete) return;
+    if (!nativeStatus.isNativeAndroid || smsSyncInFlightRef.current) return;
+
+    smsSyncInFlightRef.current = true;
+    setSmsSyncStatus({ syncing: true, message: null, needsPermission: false, error: null });
+
+    try {
+      const scan = await scanTodayCreditSms();
+      if (!scan.supported) {
+        setSmsSyncStatus({ syncing: false, message: null, needsPermission: false, error: null });
+        return;
+      }
+      if (!scan.permissionGranted) {
+        setSmsSyncStatus({
+          syncing: false,
+          message: null,
+          needsPermission: true,
+          error: scan.error || null,
+        });
+        return;
+      }
+
+      const existingRefs = new Set<string>(
+        paymentsRef.current.map((p) => p.referenceId.trim().toUpperCase())
+      );
+      let addedCount = 0;
+
+      for (const sms of scan.payments) {
+        if (!Number.isFinite(sms.amount) || sms.amount <= 0) continue;
+        if (
+          sms.rawText &&
+          !matchesAccountLast4(sms.rawText, profileRef.current?.accountLast4).ok
+        ) {
+          continue;
+        }
+        const cleanRef = (sms.referenceId || '')
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]/g, '')
+          .slice(0, VALIDATION.REFERENCE_ID_MAX);
+        if (!cleanRef) continue;
+        if (existingRefs.has(cleanRef.toUpperCase())) continue;
+
+        existingRefs.add(cleanRef.toUpperCase());
+        suppressWebVoiceRefsRef.current.add(cleanRef);
+
+        try {
+          await recordPayment(uid, {
+            amount: sms.amount,
+            currency: 'INR',
+            method: 'upi',
+            provider: sms.provider || 'Bank UPI SMS',
+            payerName: sms.payerName || '',
+            cardLast4: '',
+            referenceId: cleanRef,
+            note: 'Synced from today’s bank credit SMS',
+            receivedAtMs:
+              typeof sms.timestamp === 'number' && sms.timestamp > 0 ? sms.timestamp : undefined,
+            announced: true,
+          });
+          addedCount += 1;
+        } catch {
+          suppressWebVoiceRefsRef.current.delete(cleanRef);
+        }
+      }
+
+      const msg =
+        scan.matchedCount === 0
+          ? `Checked ${scan.scannedCount} SMS today · No bank credits found`
+          : addedCount === 0
+            ? `Up to date · ${scan.matchedCount} credit ${scan.matchedCount === 1 ? 'SMS' : 'SMS'} verified`
+            : `Synced ${addedCount} new ${addedCount === 1 ? 'payment' : 'payments'} from today's SMS`;
+
+      setSmsSyncStatus({
+        syncing: false,
+        message: msg,
+        needsPermission: false,
+        error: scan.error || null,
+      });
+    } catch (err) {
+      setSmsSyncStatus({
+        syncing: false,
+        message: null,
+        needsPermission: false,
+        error: err instanceof Error ? err.message : 'Unable to sync today’s SMS.',
+      });
+    } finally {
+      smsSyncInFlightRef.current = false;
+    }
+  }, [uid, isCounterDevice, nativeStatus.isNativeAndroid]);
+
+  useEffect(() => {
+    if (
+      !authReady ||
+      !uid ||
+      isCounterDevice ||
+      !nativeStatus.isNativeAndroid ||
+      !effectiveProfile?.registrationComplete ||
+      loadingPayments ||
+      isPrepaidLocked ||
+      isVersionBlocked
+    ) {
+      return;
+    }
+    const sessionKey = `${uid}_${localTodayKey}`;
+    if (smsSyncedSessionKeyRef.current === sessionKey) return;
+    smsSyncedSessionKeyRef.current = sessionKey;
+
+    void syncTodayCreditSms();
+  }, [
+    authReady,
+    uid,
+    isCounterDevice,
+    nativeStatus.isNativeAndroid,
+    effectiveProfile?.registrationComplete,
+    loadingPayments,
+    isPrepaidLocked,
+    isVersionBlocked,
+    localTodayKey,
+    syncTodayCreditSms,
+  ]);
 
   useEffect(() => {
     if (!uid || isCounterDevice || !effectiveProfile?.registrationComplete || isPrepaidLocked) return;
@@ -1227,6 +1406,8 @@ function ConsoleApp() {
     mobileNumber: string;
     upiId: string;
     language: VoiceLanguageCode;
+    simSlotFilter: SimSlotFilter;
+    accountLast4: string;
   }) => {
     if (!uid) return;
     await completeNewSellerRegistration(uid, {
@@ -1234,6 +1415,8 @@ function ConsoleApp() {
       mobileNumber: data.mobileNumber,
       upiId: data.upiId,
       language: data.language,
+      simSlotFilter: data.simSlotFilter,
+      accountLast4: data.accountLast4,
     });
     legacySyncedUidRef.current = uid;
   };
@@ -1377,6 +1560,20 @@ function ConsoleApp() {
   const handleSaveProfile = async (updates: MerchantProfileUpdate) => {
     if (!uid || isCounterDevice) return;
     await updateMerchantProfile(uid, updates);
+  };
+
+  const handleRemoveUpiId = async () => {
+    if (!uid || isCounterDevice) return;
+    await removeOwnUpiId(uid);
+  };
+
+  const handleSoftDeleteProfile = async () => {
+    if (!uid || isCounterDevice || !effectiveProfile) return;
+    await softDeleteMerchantProfile(uid, effectiveProfile);
+    if (nativeStatus.isNativeAndroid) {
+      await syncNativeAlertConfig({ enabled: false }).catch(() => {});
+    }
+    await handleSignOut();
   };
 
   const handleUpdateNote = async (paymentId: string, note: string) => {
@@ -1549,6 +1746,38 @@ function ConsoleApp() {
           </div>
         )}
       </div>
+    );
+  }
+
+  if (effectiveProfile.accountDeleted && !isOwner && !isCounterDevice) {
+    return (
+      <>
+        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 space-y-5 text-center">
+            <img
+              src="/biap-logo.png"
+              alt="BiAp Sound logo"
+              referrerPolicy="no-referrer"
+              className="w-12 h-12 rounded-2xl object-cover mx-auto"
+            />
+            <div className="space-y-1.5">
+              <h1 className="text-xl font-bold text-slate-900">Profile Deleted</h1>
+              <p className="text-sm text-slate-600 leading-relaxed">
+                Your profile has been deleted. Contact support if you need help restoring it.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-slate-900 rounded-xl hover:bg-slate-800 cursor-pointer min-h-[44px]"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>Sign out ({user.email})</span>
+            </button>
+          </div>
+        </div>
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -1958,6 +2187,10 @@ function ConsoleApp() {
               payments={payments}
               loadingPayments={loadingPayments}
               readOnly={isCounterDevice}
+              isNativeAndroid={nativeStatus.isNativeAndroid}
+              smsSyncStatus={smsSyncStatus}
+              onSyncTodaySms={syncTodayCreditSms}
+              onRequestSmsPermission={handleRequestSmsPermission}
               onReplayPayment={handleReplayPayment}
               onUpdateNote={handleUpdateNote}
               onRefundPayment={handleRefundPayment}
@@ -1989,6 +2222,11 @@ function ConsoleApp() {
                 onCancelPairingCode={handleCancelPairingCode}
                 onRevokeCounterDevice={handleRevokeCounterDevice}
                 onLinkCounterPhone={handleLinkCounterPhone}
+                nativeStatus={nativeStatus}
+                onOpenNotificationAccess={handleOpenNotificationAccess}
+                onRequestSmsPermission={handleRequestSmsPermission}
+                onRemoveUpiId={handleRemoveUpiId}
+                onSoftDeleteProfile={handleSoftDeleteProfile}
               />
               <div className="max-w-4xl lg:hidden pt-2">
                 <button

@@ -68,6 +68,7 @@ public class SmsPaymentBroadcastReceiver extends BroadcastReceiver {
         if (!Telephony.Sms.Intents.SMS_RECEIVED_ACTION.equals(intent.getAction())) return;
 
         Context appCtx = context.getApplicationContext();
+        recordLastSmsEvent(appCtx, "received_broadcast");
         SharedPreferences prefs = appCtx.getSharedPreferences(
             PaymentNotificationListenerService.PREFS_NAME,
             Context.MODE_PRIVATE
@@ -140,6 +141,19 @@ public class SmsPaymentBroadcastReceiver extends BroadcastReceiver {
             return;
         }
 
+        String detectedSimSlot = PaymentNotificationListenerService.detectSimSlotFromIntent(appCtx, intent);
+        String filterReason = PaymentNotificationListenerService.matchesSimAndAccountFilter(
+            appCtx,
+            prefs,
+            detectedSimSlot,
+            fullBody,
+            parsed.sourceType
+        );
+        if (filterReason != null) {
+            recordLastSmsEvent(appCtx, filterReason);
+            return;
+        }
+
         float minAmount = prefs.getFloat(PaymentNotificationListenerService.KEY_MIN_AMOUNT, 1.0f);
         if (parsed.amount < minAmount) {
             recordLastSmsEvent(appCtx, "below_min_amount:" + parsed.amount);
@@ -172,7 +186,7 @@ public class SmsPaymentBroadcastReceiver extends BroadcastReceiver {
             }
         };
         // Hard safety ceiling safely under Android's 10s BroadcastReceiver ANR limit
-        safetyHandler.postDelayed(finishOnce, 9_000L);
+        safetyHandler.postDelayed(finishOnce, 9_400L);
 
         PaymentVoiceAnnouncer.announceAndDeliver(
             appCtx,

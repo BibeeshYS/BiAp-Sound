@@ -37,9 +37,11 @@ public final class PaymentVoiceAnnouncer {
     private static final long DEDUP_TEXT_WINDOW_MS = 18_000L;     // 18 seconds for same text
     private static final long DEDUP_AMOUNT_WINDOW_MS = 12_000L;   // 12 seconds cross-source same amount
     private static final int MAX_PENDING_QUEUE = 50;
-    private static final long TTS_INIT_WATCHDOG_MS = 2_200L;
-    private static final long SPEECH_DONE_TIMEOUT_MS = 5_500L;
-    private static final long CHIME_TO_SPEECH_GAP_MS = 180L;
+    private static final long GOOGLE_TTS_INIT_WATCHDOG_MS = 3_000L;
+    private static final long OEM_TTS_INIT_WATCHDOG_MS = 1_800L;
+    private static final long SPEECH_DONE_TIMEOUT_MS = 4_800L;
+    private static final long CHIME_TO_SPEECH_GAP_MS = 120L;
+    private static final String GOOGLE_TTS_ENGINE = "com.google.android.tts";
 
     private static final Map<String, Long> recentDedupMap = new HashMap<>();
     private static final Map<String, String> recentCrossUtrMap = new HashMap<>();
@@ -195,6 +197,9 @@ public final class PaymentVoiceAnnouncer {
     private static synchronized void releaseCrossSourceDedupOnFailure(PaymentNotificationParser.ParsedPayment payment) {
         if (payment == null) return;
         String crossSourceKey = String.format(Locale.US, "cross_amt:%.2f", payment.amount);
+        String sourceKey = String.format(Locale.US, "src:%s:%.2f", payment.sourceType, payment.amount);
+        recentDedupMap.remove(payment.dedupKey);
+        recentDedupMap.remove(sourceKey);
         recentDedupMap.remove(crossSourceKey);
         recentCrossUtrMap.remove(crossSourceKey);
     }
@@ -309,7 +314,8 @@ public final class PaymentVoiceAnnouncer {
                 sessionId,
                 completeOnce,
                 resultCallback,
-                null
+                GOOGLE_TTS_ENGINE,
+                true
             );
         };
 
@@ -328,7 +334,8 @@ public final class PaymentVoiceAnnouncer {
         long sessionId,
         Runnable completeOnce,
         SpeakResultCallback resultCallback,
-        String preferredEngine
+        String preferredEngine,
+        boolean allowFallbackEngine
     ) {
         if (sessionId != activeSessionId) {
             completeOnce.run();
@@ -361,7 +368,8 @@ public final class PaymentVoiceAnnouncer {
                 completeOnce,
                 resultCallback,
                 preferredEngine != null ? preferredEngine : activeTtsEngine,
-                true
+                true,
+                allowFallbackEngine
             );
             if (spokeOrRetried) {
                 return;
@@ -370,16 +378,23 @@ public final class PaymentVoiceAnnouncer {
 
         shutdownActiveTts();
 
+        final String fallbackEngine = GOOGLE_TTS_ENGINE.equals(preferredEngine) ? null : GOOGLE_TTS_ENGINE;
+        final long watchdogMs = GOOGLE_TTS_ENGINE.equals(preferredEngine)
+            ? GOOGLE_TTS_INIT_WATCHDOG_MS
+            : OEM_TTS_INIT_WATCHDOG_MS;
+
         final boolean[] initHandled = new boolean[] { false };
         final Runnable watchdog = () -> {
             if (initHandled[0] || sessionId != activeSessionId) return;
             initHandled[0] = true;
             shutdownActiveTts();
 
-            // If default OEM engine timed out, retry Google TTS inside the SAME session
+            // Retry alternate engine (Google TTS <-> OEM default) inside the SAME session
             // without prematurely firing completeOnce / pendingResult.finish()!
-            if (preferredEngine == null) {
-                recordLastTtsEvent(appCtx, "default_tts_timeout_retrying_google");
+            if (allowFallbackEngine) {
+                recordLastTtsEvent(appCtx, GOOGLE_TTS_ENGINE.equals(preferredEngine)
+                    ? "google_tts_timeout_retrying_default"
+                    : "default_tts_timeout_retrying_google");
                 startSpeechSessionOnMainThread(
                     appCtx,
                     payment,
@@ -388,7 +403,8 @@ public final class PaymentVoiceAnnouncer {
                     sessionId,
                     completeOnce,
                     resultCallback,
-                    "com.google.android.tts"
+                    fallbackEngine,
+                    false
                 );
                 return;
             }
@@ -406,16 +422,18 @@ public final class PaymentVoiceAnnouncer {
             }
             mainHandler.postDelayed(completeOnce, 350L);
         };
-        mainHandler.postDelayed(watchdog, TTS_INIT_WATCHDOG_MS);
+        mainHandler.postDelayed(watchdog, watchdogMs);
 
         TextToSpeech.OnInitListener initListener = status -> mainHandler.post(() -> {
             if (initHandled[0] || sessionId != activeSessionId) return;
             initHandled[0] = true;
             mainHandler.removeCallbacks(watchdog);
 
-            if (status != TextToSpeech.SUCCESS && preferredEngine == null) {
+            if (status != TextToSpeech.SUCCESS && allowFallbackEngine) {
                 shutdownActiveTts();
-                recordLastTtsEvent(appCtx, "default_tts_failed_" + status + "_retrying_google");
+                recordLastTtsEvent(appCtx, GOOGLE_TTS_ENGINE.equals(preferredEngine)
+                    ? "google_tts_failed_" + status + "_retrying_default"
+                    : "default_tts_failed_" + status + "_retrying_google");
                 startSpeechSessionOnMainThread(
                     appCtx,
                     payment,
@@ -424,7 +442,8 @@ public final class PaymentVoiceAnnouncer {
                     sessionId,
                     completeOnce,
                     resultCallback,
-                    "com.google.android.tts"
+                    fallbackEngine,
+                    false
                 );
                 return;
             }
@@ -462,7 +481,8 @@ public final class PaymentVoiceAnnouncer {
                 completeOnce,
                 resultCallback,
                 preferredEngine,
-                false
+                false,
+                allowFallbackEngine
             );
         });
 
@@ -477,7 +497,7 @@ public final class PaymentVoiceAnnouncer {
                 initHandled[0] = true;
                 mainHandler.removeCallbacks(watchdog);
                 shutdownActiveTts();
-                if (preferredEngine == null) {
+                if (allowFallbackEngine) {
                     startSpeechSessionOnMainThread(
                         appCtx,
                         payment,
@@ -486,7 +506,8 @@ public final class PaymentVoiceAnnouncer {
                         sessionId,
                         completeOnce,
                         resultCallback,
-                        "com.google.android.tts"
+                        fallbackEngine,
+                        false
                     );
                     return;
                 }
@@ -519,7 +540,8 @@ public final class PaymentVoiceAnnouncer {
         Runnable completeOnce,
         SpeakResultCallback resultCallback,
         String currentEngine,
-        boolean isWarmReuse
+        boolean isWarmReuse,
+        boolean allowFallbackEngine
     ) {
         if (tts == null || sessionId != activeSessionId) {
             return false;
@@ -542,11 +564,14 @@ public final class PaymentVoiceAnnouncer {
         PaymentNotificationListenerService.SpeechPlan plan =
             PaymentNotificationListenerService.prepareLanguageAndPhrase(tts, payment, prefs);
 
-        // If default OEM engine initialized with SUCCESS but has NO usable voice packs installed,
-        // automatically retry Google TTS before giving up!
-        if (!plan.hasSupportedLanguage && !"com.google.android.tts".equals(currentEngine)) {
+        // If a warm cached binding went stale OR the active engine has NO usable voice packs installed,
+        // retry freshly (Google TTS if stale warm Google TTS, or alternate engine otherwise).
+        if (!plan.hasSupportedLanguage && (isWarmReuse || allowFallbackEngine)) {
             shutdownActiveTts();
-            recordLastTtsEvent(appCtx, "oem_tts_no_voice_retrying_google");
+            String nextEngine = isWarmReuse
+                ? GOOGLE_TTS_ENGINE
+                : (GOOGLE_TTS_ENGINE.equals(currentEngine) ? null : GOOGLE_TTS_ENGINE);
+            recordLastTtsEvent(appCtx, isWarmReuse ? "warm_tts_stale_retrying" : "tts_no_voice_retrying");
             startSpeechSessionOnMainThread(
                 appCtx,
                 payment,
@@ -555,7 +580,8 @@ public final class PaymentVoiceAnnouncer {
                 sessionId,
                 completeOnce,
                 resultCallback,
-                "com.google.android.tts"
+                nextEngine,
+                isWarmReuse
             );
             return true;
         }
@@ -568,6 +594,20 @@ public final class PaymentVoiceAnnouncer {
 
         final String utteranceId = "biapsound_rt_" + System.currentTimeMillis();
         final JSONObject payload = toJson(payment, timestamp, plan.hasSupportedLanguage);
+        final boolean[] errorHandled = new boolean[] { false };
+        final Runnable handleUtteranceError = () -> {
+            if (errorHandled[0]) return;
+            errorHandled[0] = true;
+            mainHandler.post(() -> {
+                shutdownActiveTts();
+                recordLastTtsEvent(appCtx, "tts_utterance_error");
+                if (deliverToApp) {
+                    releaseCrossSourceDedupOnFailure(payment);
+                    PaymentAlertPlugin.emitSpeechFallback(payload);
+                }
+                completeOnce.run();
+            });
+        };
 
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
             @Override
@@ -585,15 +625,14 @@ public final class PaymentVoiceAnnouncer {
             @Override
             public void onError(String id) {
                 if (utteranceId.equals(id)) {
-                    mainHandler.post(() -> {
-                        shutdownActiveTts();
-                        recordLastTtsEvent(appCtx, "tts_utterance_error");
-                        if (deliverToApp) {
-                            releaseCrossSourceDedupOnFailure(payment);
-                            PaymentAlertPlugin.emitSpeechFallback(payload);
-                        }
-                        completeOnce.run();
-                    });
+                    handleUtteranceError.run();
+                }
+            }
+
+            @Override
+            public void onError(String id, int errorCode) {
+                if (utteranceId.equals(id)) {
+                    handleUtteranceError.run();
                 }
             }
         });
@@ -601,7 +640,7 @@ public final class PaymentVoiceAnnouncer {
         requestTransientAudioFocus(appCtx);
         PaymentNotificationListenerService.playPaymentChime(mainHandler);
 
-        // Wait cleanly for the 180ms chime to finish, then invoke speak() directly with QUEUE_FLUSH
+        // Wait cleanly for the chime to finish, then invoke speak() directly with QUEUE_FLUSH
         // (avoids OEM TTS engines stalling on playSilentUtterance + QUEUE_ADD).
         mainHandler.postDelayed(() -> {
             if (sessionId != activeSessionId) {
@@ -617,10 +656,13 @@ public final class PaymentVoiceAnnouncer {
 
             if (speakCode != TextToSpeech.SUCCESS) {
                 // Re-initialize cleanly once if a cached warm TTS binding went stale while sleeping
-                // or if the default OEM engine rejected speak().
+                // or if the active engine rejected speak().
                 shutdownActiveTts();
-                if (isWarmReuse || !"com.google.android.tts".equals(currentEngine)) {
-                    recordLastTtsEvent(appCtx, "speak_error_" + speakCode + "_retrying_google");
+                if (isWarmReuse || allowFallbackEngine) {
+                    String nextEngine = isWarmReuse
+                        ? GOOGLE_TTS_ENGINE
+                        : (GOOGLE_TTS_ENGINE.equals(currentEngine) ? null : GOOGLE_TTS_ENGINE);
+                    recordLastTtsEvent(appCtx, "speak_error_" + speakCode + "_retrying");
                     startSpeechSessionOnMainThread(
                         appCtx,
                         payment,
@@ -629,7 +671,8 @@ public final class PaymentVoiceAnnouncer {
                         sessionId,
                         completeOnce,
                         resultCallback,
-                        "com.google.android.tts"
+                        nextEngine,
+                        isWarmReuse
                     );
                     return;
                 }
